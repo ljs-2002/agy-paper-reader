@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify tag matches plugin.json and package.json
+        id: meta
+        run: |
+          PLUGIN_VER=$(node -p "require('./plugin.json').version")
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [ "$PLUGIN_VER" != "$PKG_VER" ]; then
+            echo "Version mismatch: plugin.json=$PLUGIN_VER package.json=$PKG_VER" >&2
+            exit 1
+          fi
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "v${PLUGIN_VER}" ]; then
+            echo "Tag ${{ github.ref_name }} does not match plugin version v${PLUGIN_VER}" >&2
+            exit 1
+          fi
+          echo "version=${PLUGIN_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Validate Python extractor syntax
+        run: python -m py_compile scripts/extract_pdf.py
+
+      - name: Build & Pack release zip
+        run: |
+          npm run build:only
+          node scripts/pack-plugin.mjs
+          (cd release && sha256sum "paper-reader-v${{ steps.meta.outputs.version }}.zip" > SHA256SUMS.txt)
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.meta.outputs.version }}"
+          ZIP="release/paper-reader-${TAG}.zip"
+          SUMS="release/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$ZIP" "$SUMS" \
+              --title "Paper Reader ${TAG}" \
+              --generate-notes
+          fi

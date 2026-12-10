@@ -1,0 +1,15 @@
+{
+  "name": "paper-reader",
+  "displayName": "Paper Reader",
+  "version": "0.1.0",
+  "description": "Interactive bilingual academic paper reader and peer-review workspace with multi-highlight annotations and Agent-integrated Q&A write-back.",
+  "author": "ljs-2002",
+  "homepage": "https://github.com/ljs-2002/agy-paper-reader",
+  "repository": "https://github.com/ljs-2002/agy-paper-reader",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Paper Reader in the side pane",
+    "Import a PDF into Paper Reader with full bilingual translation",
+    "Fast-import a PDF into Paper Reader so I can start reading immediately"
+  ]
+}
