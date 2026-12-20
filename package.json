@@ -1,9 +1,9 @@
 {
   "name": "paper-reader",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
-  "description": "Antigravity MCP App plugin for interactive bilingual paper reading, multi-highlight notes, and Agent-integrated Q&A.",
+  "description": "Antigravity MCP App plugin for bilingual academic reading, multi-file LaTeX writing, Git 4-column version diff, inline AI revision proposals, explicit-recipe LaTeX compilation, and external peer review.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/sync-plugin.mjs",
@@ -16,9 +16,14 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "http-proxy-agent": "^9.1.0",
+    "https-proxy-agent": "^9.1.0",
+    "katex": "^0.19.1",
+    "socks-proxy-agent": "^10.1.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.2"

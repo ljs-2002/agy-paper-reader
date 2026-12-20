@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="56" height="56" alt="agy-paper-reader logo" />
   <h1>Paper Reader (<code>paper-reader</code>)</h1>
   <p>
-    <strong>面向 Google Antigravity 的交互式双语论文精读与审稿工作台 —— 支持多处高亮批注与 Agent 问答自动回填。</strong>
+    <strong>面向 Google Antigravity 的双模式论文精读与 LaTeX 写作工作台 —— 支持双语对照批注、分章 LaTeX 四栏 Diff、内联 AI 修改提案、配方化一键编译、外部模型模拟审稿与全局写作 Skills 绑定。</strong>
   </p>
   <p>
     <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md"><strong>简体中文</strong></a>
@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1?style=flat-square" alt="Antigravity Plugin" />
-    <img src="https://img.shields.io/badge/version-0.1.0-10b981?style=flat-square" alt="Version 0.1.0" />
+    <img src="https://img.shields.io/badge/version-0.2.0-10b981?style=flat-square" alt="Version 0.2.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/python-3%20%2B%20PyMuPDF-3776ab?style=flat-square" alt="Python 3 + PyMuPDF" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
@@ -19,7 +19,10 @@
 
 ---
 
-**Paper Reader**（`agy-paper-reader`）将 Google Antigravity 的侧边辅助面板（`aux_pane`）与全屏视图（`global`）打造成一个集双语精读、论文审稿与实时问答为一体的工作台。你可以秒级导入学术 PDF 并裁剪高清原图，在正文中多处划词归并到同一疑问下，一键发送给 Antigravity Agent 解答，回答不仅在对话中实时流式输出，还会自动回填并同步展示在**右侧笔记面板**与**正文对应段落/图表下方**。
+**Paper Reader**（`agy-paper-reader`）将 Google Antigravity 的侧边辅助面板（`aux_pane`）与全屏视图（`global`）打造成**读论文 + 写论文双模式学术工作台**：
+
+- **📖 读论文模式（精读与审稿）**：秒级导入学术 PDF 并裁剪高清原图，支持中英对照、跨节多高亮归并批注、向 Agent 实时提问并双处同步回填（右侧笔记面板 + 正文段落下方可折叠内联卡片）以及一键生成审稿意见/精读笔记。
+- **✍ 写论文模式（分章 LaTeX 协作与修稿）**：自动展开 `\input` / `\include` 分章 `.tex`、`.bib` 与本地图表，提供 Git/快照版本对比与**四栏中英 Diff**（`[旧英 | 新英 | 旧中 | 新中]`）、多方案**内联 AI 修改提案**与持久化撤销/重做、类 LaTeX Workshop 显式编译链一键编译、**目标顶会外部模型模拟审稿**与 PaperReview.ai 后台轮询、本地静态体检，以及全局统一的设置弹窗与写作 Skills 强制注入机制。
 
 ---
 
@@ -48,21 +51,29 @@
 
 ## 核心特性
 
-- **双处同步的 Agent 问答回填（Channel 2）**：
-  - 任意高亮卡片或疑问支持点击 `🤖 发给 Agent` 直接发往**当前对话窗口**（实时看流式回答并共享全文上下文），也支持开启 **「后台静默问」** 发往后台新对话。
-  - Agent 解答后通过 `reply_to_note` / `reply_to_notes_batch` 持久化写回，自动同步展示在**右侧笔记面板**与**正文对应段落/章节/原图下方的可折叠内联问答卡片**中。
-  - 支持单条多轮追问、`🤖 批量发未答` 批量解答，以及**单条/一键折叠模型长回答**（`收起 ▲` / `展开 ▼` 与 `↕ 折叠回答`），避免长回复遮挡后续笔记。
-- **多高亮归并与免划词直接笔记**：
-  - 支持在英文、中文或图注中划词高亮，通过悬浮工具条 `＋追加到笔记` 或卡片上的 `+ 追加高亮` 锁定连续追加模式，把跨多节的证据归并到同一条疑问下。
-  - 无需划词也可直接在任意章节标题（`✎ 本节记笔记`）、原图下方（`✎ 对此图做笔记`）或全篇（`✎ 添加总体笔记`）记录疑问。
-- **完全可自定义的标签体系**：
-  - 内置通用默认标签（`问题 / 缺点`、`亮点 / 优点`、`疑问`、`灵感 / 批注`），可通过顶部 `🏷 标签` 打开标签管理器自由增删改名称与 8 种配色。
-- **双模式 PDF 导入与按需渐进翻译**：
-  - **快速导入模式**：内置 [extract_pdf.py](scripts/extract_pdf.py)（PyMuPDF + Pillow）秒级提取双栏阅读顺序英文段落与 3× 清晰度原图，导入即读；阅读中随时点击 `🌐 译此段` / `🌐 译本节` / `🌐 译摘要` 让 Agent 渐进补全中文对照。
-  - **完整中英对照模式**：交由 Agent 按 [SKILL.md](skills/paper-reader/SKILL.md) 流程结构化提取并逐节补全双语对照。
-  - **隐藏提示词注入防护**：提取阶段自动检测并剥离白色/极小隐藏文本及跨页重复的 Canary 提示词注入块，并给出安全提示横幅。
-- **一键生成审稿意见 / 精读总结**：
-  - 点击 `✨ 一键总结` 即可基于全部高亮、笔记与问答记录生成**同行审稿意见（Peer Review）**或**精读笔记总结**，持久化保存在独立的 **「总结」** 标签页（支持在线编辑与复制）。
+### 双模式工作区与统一设置弹窗
+- **📖 读论文 / ✍ 写论文 清晰分离**：读论文模式专注 PDF 双语精读与审稿，界面清爽无写作/Diff 干扰；写论文模式专注多文件 LaTeX 协作、版本对比、一键编译、模拟审稿与静态体检。
+- **居中统一设置弹窗（`⚙ 设置`）**：带背景滚动锁定的居中模态窗，集中管理跨论文通用的 **API 与翻译通道**、**写作 Skills 绑定**、**全局 + 单篇补充术语与风格** 和 **高亮标签**。
+
+### 分章 LaTeX 写作、四栏 Diff 与一键编译 *(v0.2.0 新增)*
+- **分章工程解析与实时监听**：自动展开 `\input` / `\include` 分章 `.tex`、`.bib` 参考文献与本地图表，内置 KaTeX 公式渲染，磁盘改动后自动重载并标注待更新译文（`zhStale`）。
+- **Git 优先版本管理与四栏中英 Diff**：一键存版号（仅安全提交 `.tex`/`.bib`，无 Git 时自动降级本地快照）并按版本缓存中文译文；支持行内与四栏双语对比（`[旧英 | 新英 | 旧中 | 新中]`），以及一键导出带 `\pradd`/`\prdel` 标色的独立修订版 `.tex` 目录。
+- **内联多方案 AI 修改提案与持久化 Undo/Redo**：通过 `propose_revisions` 在正文段落下方内联展示方案 A/B/C（含同步中文翻译与跨段 `ripple` 关联修改），支持逐块采纳/放弃、过期冲突拦截以及跨重启持久化的 `Ctrl+Z` / `Ctrl+Y` 撤销重做。
+- **显式编译链一键编译**：顶部提供类似 LaTeX Workshop 的配方切换（`pdflatex -> bibtex -> pdflatex*2`、`xelatex -> bibtex -> xelatex*2`、`latexmk`、单步引擎或自定义命令），实时回显页数、解析错误/警告日志、清理辅助文件与终止编译。
+
+### 外部模型模拟审稿、全局写作 Skills 与静态体检 *(v0.2.0 新增)*
+- **免密同步 Code Reviewer 与审稿/翻译分通道**：自动只读同步 `code-reviewer` 已配置的 API Profile，也支持添加独立 Profile；可分别为翻译（Flash 轻量通道 / 外部快速 API / 主对话）与外部强模型审稿指定不同模型。
+- **全局写作 Skills 绑定（主 Agent / 外部模型分开勾选 + 搜索）**：自动发现项目、全局与已安装插件中的本地 Skills，支持关键词搜索与分通道勾选：
+  - **🤖 主 Agent（必注入）**：写论文模式下的改写、批注与审稿转交消息均会在顶部附带 `required_skills` 与 `SKILL.md` 路径，并配合 `rules/AGENTS.md` Rule 0 强制主 Agent 先读取再动笔。
+  - **🌐 外部模型（按需注入）**：仅将外部模型列勾选的 `SKILL.md` 规范（带长度保护）注入外部审稿提示词。
+- **目标顶会模拟审稿、PaperReview.ai 与附思路转交**：支持按 WWW / NeurIPS / ICML / ICLR / KDD / ACL / CVPR / SIGIR / SIGMOD / CCS 或自定义模板发起外部审稿，支持 PaperReview.ai Token 后台低频轮询与粘贴 OpenReview/导师意见；每条缺点可附带修改思路一键转交主 Agent 生成关联提案，并可导出 Rebuttal 与版本修订日志。
+- **本地静态 LaTeX 体检（`🩺 体检`）**：毫秒级离线排查缺失 `\cite` / `\ref`、未引用图表、`Fig.`/`Figure` 不一致、`TODO`/`??`、残留红色批注与术语锁违规。
+
+### 双语 PDF 精读与双处同步问答
+- **双处同步的 Agent 问答回填（Channel 2）**：支持当前对话直问与「后台静默问」，回答自动写回右侧笔记面板与正文段落/图表下方的可折叠内联卡片，支持多轮追问与批量发未答。
+- **多高亮归并与免划词直接笔记**：支持跨节多处划词归并到同一笔记，以及对章节、原图或全篇直接记笔记。
+- **双模式 PDF 导入与提示词注入防护**：快速导入（PyMuPDF 秒级提取 + 3× 高清原图 + 按需翻译）与完整中英对照导入，自动检测并剥离隐藏/白色 Canary 提示词注入。
+- **一键生成审稿意见 / 精读总结**：基于全部高亮与问答持久化生成并在线编辑报告。
 
 ---
 
@@ -93,7 +104,7 @@ flowchart LR
 
 ### 方式一：下载 Release 压缩包 *（推荐，免编译）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.1.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.2.0.zip`。
 2. 将压缩包内的 `paper-reader/` 文件夹解压到 Antigravity 全局插件目录（需安装在 Agent 后端所在主机）：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\paper-reader\`
    - **macOS / Linux**：`~/.gemini/config/plugins/paper-reader/`
@@ -156,7 +167,7 @@ npm test            # 运行 MCP 服务与存储端到端测试
 npm run pack        # 构建、同步并生成 release/paper-reader-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
+推送版本标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
 
 ---
 

@@ -459,13 +459,40 @@ def extract_pdf(pdf_path: str, out_dir: str, paper_id: str | None = None, title_
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract paper sections and figures from PDF.")
     parser.add_argument("--pdf", required=True, help="Path to input PDF")
-    parser.add_argument("--out-dir", required=True, help="Output paper directory")
+    parser.add_argument("--out-dir", default=None, help="Output paper directory")
     parser.add_argument("--paper-id", default=None, help="Optional paper ID")
     parser.add_argument("--title", default=None, help="Optional title override")
+    parser.add_argument("--page-count", action="store_true", help="Print PDF page count JSON and exit")
+    parser.add_argument("--render-pdf-fig", default=None, help="Render page 1 of PDF to this PNG path and exit")
     args = parser.parse_args()
 
     if not os.path.exists(args.pdf):
         print(f"PDF not found: {args.pdf}", file=sys.stderr)
+        return 1
+
+    if args.page_count:
+        doc = fitz.open(args.pdf)
+        count = len(doc)
+        doc.close()
+        print(json.dumps({"pageCount": count}))
+        return 0
+
+    if args.render_pdf_fig:
+        os.makedirs(os.path.dirname(os.path.abspath(args.render_pdf_fig)), exist_ok=True)
+        doc = fitz.open(args.pdf)
+        if len(doc) == 0:
+            doc.close()
+            print("Empty PDF figure", file=sys.stderr)
+            return 1
+        page = doc[0]
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
+        pix.save(args.render_pdf_fig)
+        doc.close()
+        print(json.dumps({"outPng": os.path.abspath(args.render_pdf_fig)}))
+        return 0
+
+    if not args.out_dir:
+        print("--out-dir is required for full extraction", file=sys.stderr)
         return 1
 
     extract_pdf(args.pdf, args.out_dir, paper_id=args.paper_id, title_override=args.title)

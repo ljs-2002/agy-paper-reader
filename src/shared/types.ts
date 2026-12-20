@@ -7,20 +7,174 @@ export interface TagDef {
   description?: string;
 }
 
+export type PaperSourceType = 'pdf' | 'latex';
+export type ViewMode = 'bilingual' | 'zh' | 'en';
+export type DiffMode = 'off' | 'inline' | 'side_by_side';
+export type TranslationEngineMode = 'agent_flash' | 'external_api' | 'agent_main';
+
+export type CompileRecipeId =
+  | 'pdflatex_bibtex'
+  | 'xelatex_bibtex'
+  | 'pdflatex_biber'
+  | 'pdflatex'
+  | 'xelatex'
+  | 'bibtex'
+  | 'latexmk'
+  | 'custom';
+
+export type ApiProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+export type ProxyMode = 'system' | 'direct' | 'custom';
+export type ReasoningEffort = 'default' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface LlmProfileStored {
+  id: string;
+  name: string;
+  protocol: ApiProtocol;
+  base_url: string;
+  api_key: string;
+  model: string;
+  reasoning_effort: ReasoningEffort;
+  thinking_budget_tokens?: number | null;
+  proxy_mode: ProxyMode;
+  proxy_url?: string;
+  max_tokens?: number;
+  timeout_ms?: number;
+  custom_headers?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LlmProfilePublic {
+  id: string;
+  name: string;
+  origin: 'paper-reader' | 'code-reviewer';
+  protocol: ApiProtocol;
+  base_url: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  model: string;
+  reasoning_effort: ReasoningEffort;
+  thinking_budget_tokens?: number | null;
+  proxy_mode: ProxyMode;
+  proxy_url?: string;
+  max_tokens: number;
+  timeout_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewTemplate {
+  id: string;
+  name: string;
+  venue: string;
+  style: string;
+  systemPrompt: string;
+  builtIn?: boolean;
+}
+
 export interface ReaderSettings {
   tags: TagDef[];
-  defaultViewMode: 'bilingual' | 'zh' | 'en';
+  defaultViewMode: ViewMode;
   defaultBackgroundAsk: boolean;
   fontSizePx: number;
+  translationEngine: TranslationEngineMode;
+  reviewProfileId?: string | null;
+  translationProfileId?: string | null;
+  customReviewTemplates: ReviewTemplate[];
+  globalGlossary: ProjectGlossary;
+  skillBindings: SkillBindingsConfig;
+}
+
+export interface DeadlineEntry {
+  label: string;
+  isoUtc: string;
+  inputMode: 'aoe' | 'beijing';
+  rawInput: string;
+}
+
+export interface DeadlineConfig {
+  venueName?: string;
+  abstractDeadline?: DeadlineEntry | null;
+  fullPaperDeadline?: DeadlineEntry | null;
+}
+
+export interface GlossaryRule {
+  id: string;
+  term: string;
+  preferred: string;
+  avoid?: string;
+  note?: string;
+}
+
+export interface ProjectGlossary {
+  rules: GlossaryRule[];
+  styleNotes: string;
+}
+
+export interface InstalledSkillInfo {
+  id: string;
+  name: string;
+  description: string;
+  skillMdPath: string;
+  scope: 'workspace' | 'global' | 'plugin';
+  sourceLabel: string;
+}
+
+export interface BoundSkillRef {
+  name: string;
+  skillMdPath: string;
+}
+
+export interface SkillBindingsConfig {
+  agentSkills: BoundSkillRef[];
+  externalSkills: BoundSkillRef[];
+}
+
+export interface BibEntry {
+  key: string;
+  type?: string;
+  title?: string;
+  author?: string;
+  year?: string;
+  venue?: string;
+}
+
+export interface LatexCompileConfig {
+  recipe: CompileRecipeId;
+  customCommand?: string;
+  outputPdfRelPath?: string;
+  lastCompiledAt?: string;
+  lastCompileOk?: boolean;
+  lastPageCount?: number | null;
+}
+
+export interface LatexProjectMeta {
+  projectDir: string;
+  mainTexRelPath: string;
+  chapterFiles: string[];
+  bibFiles: string[];
+  compile: LatexCompileConfig;
+  isGitRepo?: boolean;
+}
+
+export interface BlockSourceSpan {
+  fileRelPath: string;
+  startOffset: number;
+  endOffset: number;
+  startLine: number;
+  endLine: number;
+  rawHash: string;
 }
 
 export interface PaperSummary {
   paperId: string;
+  sourceType: PaperSourceType;
   titleEn: string;
   titleZh: string;
   authors?: string;
   venue?: string;
   sourcePdfPath?: string;
+  projectDir?: string;
   importMode: 'fast' | 'bilingual';
   sectionCount: number;
   blockCount: number;
@@ -28,6 +182,10 @@ export interface PaperSummary {
   noteCount: number;
   unansweredCount: number;
   reportCount: number;
+  pendingProposalCount: number;
+  pendingReviewCount: number;
+  compiledPageCount?: number | null;
+  deadlines?: DeadlineConfig;
   createdAt: string;
   updatedAt: string;
 }
@@ -37,7 +195,13 @@ export interface ContentBlock {
   type: 'paragraph' | 'figure' | 'table' | 'equation' | 'algorithm' | 'callout';
   en: string;
   zh?: string;
+  rawTex?: string;
+  sourceSpan?: BlockSourceSpan;
+  enHash?: string;
+  zhForEnHash?: string;
+  zhStale?: boolean;
   figureFile?: string;
+  figureRelPath?: string;
   captionEn?: string;
   captionZh?: string;
   meta?: Record<string, unknown>;
@@ -48,11 +212,14 @@ export interface Section {
   level: 1 | 2;
   titleEn: string;
   titleZh?: string;
+  sourceFile?: string;
+  rawHeadingTex?: string;
   blocks: ContentBlock[];
 }
 
 export interface PaperDocument {
   paperId: string;
+  sourceType?: PaperSourceType;
   titleEn: string;
   titleZh?: string;
   authors?: string;
@@ -60,6 +227,12 @@ export interface PaperDocument {
   abstractEn?: string;
   abstractZh?: string;
   sourcePdfPath?: string;
+  latex?: LatexProjectMeta;
+  bibEntries?: Record<string, BibEntry>;
+  deadlines?: DeadlineConfig;
+  glossary?: ProjectGlossary;
+  skillBindings?: SkillBindingsConfig;
+  compiledPageCount?: number | null;
   importMode: 'fast' | 'bilingual';
   promptInjectionNotice?: string;
   sections: Section[];
@@ -105,7 +278,7 @@ export interface NoteRecord {
 
 export interface ReportRecord {
   id: string;
-  kind: 'review' | 'reading_notes';
+  kind: 'review' | 'reading_notes' | 'rebuttal' | 'changelog';
   title: string;
   contentMarkdown: string;
   createdAt: string;
@@ -120,11 +293,236 @@ export interface PaperNotesFile {
   updatedAt: string;
 }
 
+// ---------- Proposals ----------
+
+export interface ProposalHunk {
+  id: string;
+  blockId: string;
+  sectionId?: string;
+  fileRelPath?: string;
+  role: 'primary' | 'ripple';
+  reason?: string;
+  originalTex: string;
+  proposedTex: string;
+  originalEn?: string;
+  proposedEn?: string;
+  proposedZh?: string;
+  status: 'pending' | 'accepted' | 'dismissed';
+}
+
+export interface ProposalVariant {
+  id: string;
+  label: string;
+  rationale?: string;
+  hunks: ProposalHunk[];
+}
+
+export interface ProposalBatch {
+  id: string;
+  title: string;
+  source: 'agent' | 'llm';
+  noteId?: string;
+  reviewItemId?: string;
+  scopeLabel?: string;
+  activeVariantId: string;
+  variants: ProposalVariant[];
+  status: 'open' | 'resolved' | 'dismissed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaperProposalsFile {
+  paperId: string;
+  proposalsRev: number;
+  batches: ProposalBatch[];
+  updatedAt: string;
+}
+
+// ---------- Persistent Undo / Redo ----------
+
+export interface EditUnitRecord {
+  fileRelPath: string;
+  blockId?: string;
+  beforeRawTex: string;
+  afterRawTex: string;
+  beforeZh?: string;
+  afterZh?: string;
+  prefixContext?: string;
+  suffixContext?: string;
+  originalOffset?: number;
+}
+
+export interface EditHistoryEntry {
+  id: string;
+  timestamp: string;
+  summary: string;
+  source: 'proposal' | 'manual';
+  proposalBatchId?: string;
+  proposalVariantId?: string;
+  proposalHunkIds?: string[];
+  hunkId?: string;
+  edits: EditUnitRecord[];
+}
+
+export interface EditHistoryFile {
+  paperId: string;
+  historyRev: number;
+  undoStack: EditHistoryEntry[];
+  redoStack: EditHistoryEntry[];
+  updatedAt: string;
+}
+
+// ---------- Versioning & Diff ----------
+
+export interface VersionRef {
+  id: string;
+  kind: 'working' | 'git_tag' | 'git_commit' | 'snapshot';
+  label: string;
+  ref?: string;
+  message?: string;
+  createdAt: string;
+  hasZhCache?: boolean;
+}
+
+export interface ZhCacheFile {
+  refId: string;
+  byBlockId: Record<string, string>;
+  byEnHash: Record<string, string>;
+  sectionTitles: Record<string, string>;
+  titleZh?: string;
+  abstractZh?: string;
+  savedAt: string;
+}
+
+export interface LocalSnapshotRecord {
+  id: string;
+  tag: string;
+  message?: string;
+  createdAt: string;
+  files: Record<string, string>; // relPath -> raw file content
+  document: PaperDocument;
+}
+
+export interface DiffToken {
+  op: 'eq' | 'del' | 'ins';
+  text: string;
+}
+
+export interface DiffBlockPair {
+  key: string;
+  sectionId: string;
+  sectionTitleEn: string;
+  sectionTitleZh?: string;
+  sourceFile?: string;
+  status: 'unchanged' | 'modified' | 'added' | 'removed';
+  oldBlock?: ContentBlock | null;
+  newBlock?: ContentBlock | null;
+  enTokens?: DiffToken[];
+  zhTokens?: DiffToken[];
+}
+
+// ---------- Compile ----------
+
+export interface CompileLogIssue {
+  severity: 'error' | 'warning';
+  file?: string;
+  line?: number;
+  message: string;
+}
+
+export interface CompileJobState {
+  running: boolean;
+  recipe: CompileRecipeId;
+  recipeLabel: string;
+  stepIndex: number;
+  stepTotal: number;
+  currentStep: string;
+  startedAt?: string;
+  finishedAt?: string;
+  ok?: boolean;
+  exitCode?: number | null;
+  pageCount?: number | null;
+  pdfPath?: string;
+  issues: CompileLogIssue[];
+  logTail: string;
+}
+
+// ---------- External Reviews, PaperReview.ai & Linter ----------
+
+export type ReviewDisposition = 'pending' | 'proposal_linked' | 'resolved' | 'wont_fix';
+
+export interface ReviewItem {
+  id: string;
+  runId: string;
+  source: 'external_llm' | 'paperreview_ai' | 'imported';
+  sourceLabel: string;
+  category: 'summary' | 'strength' | 'weakness' | 'question' | 'suggestion' | 'score';
+  severity?: 'major' | 'minor' | 'note';
+  title: string;
+  content: string;
+  sectionId?: string;
+  blockId?: string;
+  disposition: ReviewDisposition;
+  dispositionNote?: string;
+  linkedProposalIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReviewRunRecord {
+  id: string;
+  source: 'external_llm' | 'paperreview_ai' | 'imported';
+  title: string;
+  venue?: string;
+  style?: string;
+  scopeLabel?: string;
+  modelLabel?: string;
+  status: 'running' | 'done' | 'failed';
+  error?: string;
+  rawMarkdown?: string;
+  overallScore?: string;
+  createdAt: string;
+  finishedAt?: string;
+}
+
+export interface PaperReviewAiJob {
+  id: string;
+  token: string;
+  status: 'polling' | 'done' | 'failed';
+  lastCheckedAt?: string;
+  attempts: number;
+  error?: string;
+  runId?: string;
+  createdAt: string;
+}
+
+export interface PaperReviewsFile {
+  paperId: string;
+  reviewsRev: number;
+  runs: ReviewRunRecord[];
+  items: ReviewItem[];
+  paperReviewJobs: PaperReviewAiJob[];
+  updatedAt: string;
+}
+
+export interface LintIssue {
+  id: string;
+  rule: 'broken_ref' | 'broken_cite' | 'inconsistent_abbrev' | 'todo_marker' | 'red_draft';
+  severity: 'error' | 'warning';
+  message: string;
+  fileRelPath?: string;
+  sectionId?: string;
+  blockId?: string;
+  line?: number;
+  snippet?: string;
+}
+
 export const DEFAULT_TAGS: TagDef[] = [
   { id: 'weakness', label: '问题 / 缺点', color: 'red', description: 'Methodological flaws, missing baselines, or unclear claims' },
   { id: 'strength', label: '亮点 / 优点', color: 'green', description: 'Novelty, strong evaluations, or key insights' },
   { id: 'question', label: '疑问', color: 'amber', description: 'Questions to ask the Agent or authors' },
   { id: 'note', label: '灵感 / 批注', color: 'blue', description: 'General notes, ideas, or cross-references' },
+  { id: 'revise', label: '待修改', color: 'purple', description: 'Passages to rewrite, polish, or tighten' },
 ];
 
 export const DEFAULT_SETTINGS: ReaderSettings = {
@@ -132,4 +530,21 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   defaultViewMode: 'bilingual',
   defaultBackgroundAsk: false,
   fontSizePx: 15,
+  translationEngine: 'agent_flash',
+  reviewProfileId: null,
+  translationProfileId: null,
+  customReviewTemplates: [],
+  globalGlossary: { rules: [], styleNotes: '' },
+  skillBindings: { agentSkills: [], externalSkills: [] },
+};
+
+export const COMPILE_RECIPE_LABELS: Record<CompileRecipeId, string> = {
+  pdflatex_bibtex: 'pdflatex → bibtex → pdflatex×2 (完整英文编译)',
+  xelatex_bibtex: 'xelatex → bibtex → xelatex×2 (完整 XeLaTeX 编译)',
+  pdflatex_biber: 'pdflatex → biber → pdflatex×2 (biblatex 完整编译)',
+  pdflatex: 'PDFLaTeX (单次快编)',
+  xelatex: 'XeLaTeX (单次快编)',
+  bibtex: 'BibTeX (仅编译参考文献)',
+  latexmk: 'LaTeXmk (增量编译)',
+  custom: '自定义编译命令',
 };

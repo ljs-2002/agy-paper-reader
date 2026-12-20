@@ -5,8 +5,42 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { PaperReaderStore, resolveDataDir, resolvePluginRoot } from '../shared/store.js';
-import { NoteRecord, PaperDocument, ReaderSettings } from '../shared/types.js';
-import { importPdfFast } from './pdfImporter.js';
+import {
+  ApiProtocol,
+  CompileRecipeId,
+  DeadlineConfig,
+  NoteRecord,
+  PaperDocument,
+  ProjectGlossary,
+  ProposalBatch,
+  ProposalHunk,
+  ProposalVariant,
+  ProxyMode,
+  ReaderSettings,
+  ReasoningEffort,
+  ReviewDisposition,
+  ReviewTemplate,
+  SkillBindingsConfig,
+} from '../shared/types.js';
+import { LatexCompileManager } from './latexCompiler.js';
+import { runLatexStaticLint } from './latexLinter.js';
+import {
+  cleanLatexToReadable,
+  createDiskFileReader,
+  parseLatexProjectFromReader,
+} from './latexParser.js';
+import { LatexEditSpec, LatexWorkspaceManager } from './latexWriter.js';
+import { fetchLlmModels, testLlmProfile } from './llmClient.js';
+import { LlmProfileManager } from './llmProfiles.js';
+import { importPdfFast, readLatexFigureBase64, readPdfPageCount } from './pdfImporter.js';
+import {
+  BUILTIN_VENUES,
+  ReviewAndTranslationEngine,
+  sanitizePaperReviewJob,
+  sanitizeReviewsForPublic,
+} from './reviewEngine.js';
+import { discoverLocalSkills } from './skillDiscovery.js';
+import { VersionManager, isGitRepository } from './versionManager.js';
 
 const APP_URI = 'ui://paper-reader/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -47,7 +81,9 @@ const ContentBlockSchema = z.object({
   type: z.enum(['paragraph', 'figure', 'table', 'equation', 'algorithm', 'callout']),
   en: z.string(),
   zh: z.string().optional(),
+  rawTex: z.string().optional(),
   figureFile: z.string().optional(),
+  figureRelPath: z.string().optional(),
   captionEn: z.string().optional(),
   captionZh: z.string().optional(),
   meta: z.record(z.unknown()).optional(),
@@ -58,11 +94,13 @@ const SectionSchema = z.object({
   level: z.union([z.literal(1), z.literal(2)]),
   titleEn: z.string(),
   titleZh: z.string().optional(),
+  sourceFile: z.string().optional(),
   blocks: z.array(ContentBlockSchema),
 });
 
 const PaperInputSchema = z.object({
   paperId: z.string(),
+  sourceType: z.enum(['pdf', 'latex']).optional(),
   titleEn: z.string(),
   titleZh: z.string().optional(),
   authors: z.string().optional(),
@@ -110,18 +148,124 @@ const NoteInputSchema = z.object({
   updatedAt: z.string().optional(),
 });
 
+const CompileRecipeSchema = z.enum([
+  'pdflatex_bibtex',
+  'xelatex_bibtex',
+  'pdflatex_biber',
+  'pdflatex',
+  'xelatex',
+  'bibtex',
+  'latexmk',
+  'custom',
+]);
+
+const DeadlineEntrySchema = z
+  .object({
+    label: z.string(),
+    isoUtc: z.string(),
+    inputMode: z.enum(['aoe', 'beijing']),
+    rawInput: z.string(),
+  })
+  .nullable()
+  .optional();
+
+const DeadlineConfigSchema = z.object({
+  venueName: z.string().optional(),
+  abstractDeadline: DeadlineEntrySchema,
+  fullPaperDeadline: DeadlineEntrySchema,
+});
+
+const GlossaryConfigSchema = z.object({
+  rules: z.array(
+    z.object({
+      id: z.string(),
+      term: z.string(),
+      preferred: z.string(),
+      avoid: z.string().optional(),
+      note: z.string().optional(),
+    }),
+  ),
+  styleNotes: z.string().default(''),
+});
+
+const BoundSkillRefSchema = z.object({
+  name: z.string(),
+  skillMdPath: z.string(),
+});
+
+const SkillBindingsSchema = z.object({
+  agentSkills: z.array(BoundSkillRefSchema).default([]),
+  externalSkills: z.array(BoundSkillRefSchema).default([]),
+});
+
+function findBlockLocation(doc: PaperDocument, blockId: string) {
+  for (const sec of doc.sections) {
+    for (const blk of sec.blocks) {
+      if (blk.id === blockId) {
+        return { section: sec, block: blk };
+      }
+    }
+  }
+  return null;
+}
+
 export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: string): McpServer {
+  const workspace = new LatexWorkspaceManager(store, pluginRoot);
+  const compiler = new LatexCompileManager(store, pluginRoot);
+  const versionManager = new VersionManager(store);
+  const profileManager = new LlmProfileManager(store.dataDir);
+  const reviewEngine = new ReviewAndTranslationEngine(store, profileManager, versionManager);
+  reviewEngine.resumePendingPaperReviewJobs();
+
   const server = new McpServer({
     name: 'paper-reader',
-    version: '0.1.0',
+    version: '0.2.0',
   });
+
+  async function importLatexProjectInternal(options: {
+    projectDir: string;
+    mainTexRelPath?: string;
+    paperId?: string;
+    titleEn?: string;
+    titleZh?: string;
+  }) {
+    const resolvedDir = path.resolve(options.projectDir);
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+      throw new Error(`LaTeX project directory not found: ${resolvedDir}`);
+    }
+    const reader = createDiskFileReader(resolvedDir);
+    const isGit = await isGitRepository(resolvedDir);
+    const parsed = parseLatexProjectFromReader(reader, {
+      projectDir: resolvedDir,
+      paperId: options.paperId,
+      mainTexRelPath: options.mainTexRelPath,
+      titleEnOverride: options.titleEn,
+      isGitRepo: isGit,
+    });
+    const pdfRel = parsed.document.latex?.compile.outputPdfRelPath;
+    if (pdfRel) {
+      const pdfAbs = path.resolve(resolvedDir, pdfRel);
+      if (fs.existsSync(pdfAbs)) {
+        const pc = await readPdfPageCount(pluginRoot, pdfAbs);
+        parsed.document.compiledPageCount = pc;
+        if (parsed.document.latex) parsed.document.latex.compile.lastPageCount = pc;
+      }
+    }
+    if (options.titleZh) {
+      parsed.document.titleZh = options.titleZh;
+    }
+
+    const paper = store.mergeReparsedLatexPaper(parsed.document.paperId, parsed.document);
+    workspace.ensureWatching(paper.paperId);
+    return { paper, parsed };
+  }
 
   // 1. UI HTML resource
   server.registerResource(
     'paper-reader-ui',
     APP_URI,
     {
-      description: 'Paper Reader interactive bilingual reading & annotation UI',
+      description: 'Paper Reader interactive bilingual reading, LaTeX writing, diffing & peer-review UI',
       mimeType: APP_MIME,
       _meta: {
         ui: {
@@ -145,13 +289,13 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     }),
   );
 
-  // 2. Main UI entrypoint tool (small payload < 100 KB; full paper fetched via app_get_paper)
+  // 2. Main UI entrypoint tool
   server.registerTool(
     'open_paper_reader',
     {
       title: 'Paper Reader',
       description:
-        'Open the Paper Reader interactive bilingual workspace in the side pane or full-page view to read papers, highlight passages, and exchange Q&A notes.',
+        'Open the Paper Reader interactive workspace (PDF reading + multi-file LaTeX writing, Git version 4-column diff, inline AI revision proposals, LaTeX compilation, and peer review).',
       inputSchema: {
         paper_id: z.string().optional().describe('Optional paper ID to open immediately'),
         tab: z.enum(['reader', 'reports', 'library']).optional().describe('Optional initial tab'),
@@ -177,13 +321,17 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           ? paper_id
           : library[0]?.paperId || null;
 
+      if (activePaperId) {
+        workspace.ensureWatching(activePaperId);
+      }
+
       return {
         content: [
           {
             type: 'text',
             text: activePaperId
-              ? `Opened Paper Reader (${library.length} paper(s) in library; active: ${activePaperId}).`
-              : 'Opened Paper Reader (library is empty — import a PDF to get started).',
+              ? `Opened Paper Reader (${library.length} item(s) in library; active: ${activePaperId}).`
+              : 'Opened Paper Reader (library is empty — import a PDF or LaTeX project to get started).',
           },
         ],
         structuredContent: {
@@ -235,11 +383,11 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           {
             type: 'text',
             text:
-              `Imported paper "${paper.titleEn}" (paper_id: ${paper.paperId}) in ${mode} mode: ` +
+              `Imported PDF "${paper.titleEn}" (paper_id: ${paper.paperId}) in ${mode} mode: ` +
               `${summary.sectionCount} sections, ${summary.blockCount} blocks, ${summary.figureCount} figures.` +
               (paper.promptInjectionNotice ? `\n[Security Notice] ${paper.promptInjectionNotice}` : '') +
               (mode === 'bilingual'
-                ? '\nNext step: call get_paper_context by section and update_translations to populate Chinese translations, then open_paper_reader.'
+                ? '\nNext step: translate sections and call update_translations, then open_paper_reader.'
                 : '\nNext step: call open_paper_reader(paper_id) so the user can start reading immediately.'),
           },
         ],
@@ -256,6 +404,249 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
   );
 
   server.registerTool(
+    'import_latex_project',
+    {
+      title: 'Import Multi-file LaTeX Paper Project',
+      description:
+        'Import a local LaTeX paper project (auto-discovering main.tex, \\input/\\include chapter .tex files, .bib references, local figures, Git history, and compiled PDF page count) into Paper Reader for interactive writing, version diffing, and inline AI proposals.',
+      inputSchema: {
+        project_dir: z.string().describe('Absolute path to the LaTeX project root directory'),
+        main_tex: z.string().optional().describe('Optional relative path to main .tex file (auto-detected if omitted)'),
+        paper_id: z.string().optional().describe('Optional custom paper ID'),
+        title_en: z.string().optional().describe('Optional title override'),
+        title_zh: z.string().optional().describe('Optional Chinese title'),
+      },
+    },
+    async ({ project_dir, main_tex, paper_id, title_en, title_zh }) => {
+      const { paper, parsed } = await importLatexProjectInternal({
+        projectDir: project_dir,
+        mainTexRelPath: main_tex,
+        paperId: paper_id,
+        titleEn: title_en,
+        titleZh: title_zh,
+      });
+
+      const sectionsPreview = paper.sections.map((s) => ({
+        sectionId: s.id,
+        titleEn: s.titleEn,
+        sourceFile: s.sourceFile,
+        blockCount: s.blocks.length,
+      }));
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              `Imported LaTeX project "${paper.titleEn}" (paper_id: ${paper.paperId}): ` +
+              `${parsed.chapterFiles.length} .tex file(s), ${paper.sections.length} sections, ` +
+              `${Object.keys(paper.bibEntries || {}).length} BibTeX entries` +
+              `${paper.latex?.isGitRepo ? ' (Git repo detected)' : ' (local snapshot mode)'}` +
+              `${paper.compiledPageCount ? `, compiled PDF: ${paper.compiledPageCount} pages` : ''}.`,
+          },
+        ],
+        structuredContent: {
+          paperId: paper.paperId,
+          titleEn: paper.titleEn,
+          mainTex: paper.latex?.mainTexRelPath,
+          chapterFiles: parsed.chapterFiles,
+          bibFiles: parsed.bibFiles,
+          isGitRepo: Boolean(paper.latex?.isGitRepo),
+          compiledPageCount: paper.compiledPageCount ?? null,
+          sectionsPreview,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'propose_revisions',
+    {
+      title: 'Propose Inline Paper Revisions (Single or Multi-Variant)',
+      description:
+        'Submit reviewable inline revision proposals (1 or more candidate variants, supporting both primary edits and ripple/consistency edits across paragraphs or chapters) to Paper Reader. ALWAYS include synchronized proposed_zh when updating bilingual papers so accepting updates both EN .tex and ZH immediately.',
+      inputSchema: {
+        paper_id: z.string(),
+        title: z.string().describe('Short summary of this revision batch'),
+        source: z.enum(['agent', 'llm']).optional().default('agent'),
+        note_id: z.string().optional().describe('Optional note ID that triggered this revision'),
+        review_item_id: z.string().optional().describe('Optional review item ID linked to this revision'),
+        scope_label: z.string().optional().describe('Optional scope label (e.g. Section 3 or Full Paper)'),
+        reply_markdown: z
+          .string()
+          .optional()
+          .describe('Optional concise reply also written back to note_id if provided'),
+        variants: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              label: z.string().describe('Variant tab label, e.g. "方案 A（紧凑学术）"'),
+              rationale: z.string().optional(),
+              hunks: z
+                .array(
+                  z.object({
+                    id: z.string().optional(),
+                    block_id: z.string().describe('Target ContentBlock ID in Paper Reader'),
+                    role: z.enum(['primary', 'ripple']).optional().default('primary'),
+                    reason: z.string().optional().describe('Why this block is changed (especially for ripple edits)'),
+                    original_tex: z.string().optional().describe('Optional original raw LaTeX (auto-filled from current block if omitted)'),
+                    proposed_tex: z.string().describe('Complete proposed replacement raw LaTeX for this block'),
+                    proposed_zh: z
+                      .string()
+                      .optional()
+                      .describe('Synchronized Chinese translation for the revised block'),
+                  }),
+                )
+                .min(1),
+            }),
+          )
+          .min(1),
+      },
+    },
+    async ({ paper_id, title, source, note_id, review_item_id, scope_label, reply_markdown, variants }) => {
+      const paper = store.getPaper(paper_id);
+      if (!paper) {
+        return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
+      }
+
+      const now = new Date().toISOString();
+      const batchId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const missingBlockIds: string[] = [];
+
+      const normalizedVariants: ProposalVariant[] = variants.map((v, vIdx) => {
+        const varId = v.id || `var_${vIdx + 1}`;
+        const hunks: ProposalHunk[] = v.hunks.map((h, hIdx) => {
+          const loc = findBlockLocation(paper, h.block_id);
+          if (!loc) missingBlockIds.push(h.block_id);
+          const origTex = h.original_tex ?? loc?.block.rawTex ?? loc?.block.en ?? '';
+          const origEn = loc?.block.en ?? cleanLatexToReadable(origTex);
+          const propEn = cleanLatexToReadable(h.proposed_tex);
+          return {
+            id: h.id || `hunk_${vIdx + 1}_${hIdx + 1}_${Math.random().toString(36).slice(2, 5)}`,
+            blockId: h.block_id,
+            sectionId: loc?.section.id,
+            fileRelPath: loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile,
+            role: h.role || 'primary',
+            reason: h.reason,
+            originalTex: origTex,
+            proposedTex: h.proposed_tex,
+            originalEn: origEn,
+            proposedEn: propEn,
+            proposedZh: h.proposed_zh?.trim() || undefined,
+            status: 'pending',
+          };
+        });
+        return {
+          id: varId,
+          label: v.label || `方案 ${String.fromCharCode(65 + vIdx)}`,
+          rationale: v.rationale,
+          hunks,
+        };
+      });
+
+      const batch: ProposalBatch = {
+        id: batchId,
+        title: title.trim() || '修改提案',
+        source,
+        noteId: note_id,
+        reviewItemId: review_item_id,
+        scopeLabel: scope_label,
+        activeVariantId: normalizedVariants[0].id,
+        variants: normalizedVariants,
+        status: 'open',
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const saved = store.saveProposalBatch(paper_id, batch);
+
+      if (note_id && reply_markdown && reply_markdown.trim()) {
+        try {
+          store.appendAgentReply(paper_id, note_id, reply_markdown.trim());
+        } catch {
+          // ignore missing note
+        }
+      }
+      if (review_item_id) {
+        try {
+          store.linkProposalToReviewItem(paper_id, review_item_id, batch.id);
+        } catch {
+          // ignore missing review item
+        }
+      }
+
+      const primaryCount = normalizedVariants[0].hunks.filter((h) => h.role === 'primary').length;
+      const rippleCount = normalizedVariants[0].hunks.filter((h) => h.role === 'ripple').length;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              `Submitted proposal batch "${batch.title}" (id: ${batch.id}, ${normalizedVariants.length} variant(s), ` +
+              `${primaryCount} primary + ${rippleCount} ripple hunk(s), proposalsRev: ${saved.proposalsRev}).` +
+              (missingBlockIds.length ? ` Warning: unknown block_ids: ${missingBlockIds.join(', ')}` : ''),
+          },
+        ],
+        structuredContent: {
+          paperId: paper_id,
+          batchId: batch.id,
+          variantCount: normalizedVariants.length,
+          proposalsRev: saved.proposalsRev,
+          missingBlockIds,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'list_proposals',
+    {
+      title: 'List Revision Proposals',
+      description: 'Inspect open or resolved inline revision proposal batches for a paper.',
+      inputSchema: {
+        paper_id: z.string(),
+        status: z.enum(['all', 'open', 'resolved', 'dismissed']).optional().default('open'),
+      },
+    },
+    async ({ paper_id, status }) => {
+      const file = store.getProposalsFile(paper_id);
+      const batches = status === 'all' ? file.batches : file.batches.filter((b) => b.status === status);
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ paperId: paper_id, batches }, null, 2) }],
+        structuredContent: { paperId: paper_id, proposalsRev: file.proposalsRev, batches },
+      };
+    },
+  );
+
+  server.registerTool(
+    'list_review_items',
+    {
+      title: 'List Paper Peer Review Items',
+      description:
+        'List structured peer-review critiques (from external LLM reviews, PaperReview.ai, or imported OpenReview feedback) and their disposition status.',
+      inputSchema: {
+        paper_id: z.string(),
+        item_ids: z.array(z.string()).optional(),
+        disposition: z.enum(['all', 'pending', 'proposal_linked', 'resolved', 'wont_fix']).optional().default('all'),
+      },
+    },
+    async ({ paper_id, item_ids, disposition }) => {
+      const file = store.getReviewsFile(paper_id);
+      const idSet = item_ids ? new Set(item_ids) : null;
+      const items = file.items.filter((it) => {
+        if (idSet && !idSet.has(it.id)) return false;
+        if (disposition !== 'all' && it.disposition !== disposition) return false;
+        return true;
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ paperId: paper_id, runs: file.runs, items }, null, 2) }],
+        structuredContent: { paperId: paper_id, reviewsRev: file.reviewsRev, runs: file.runs, items },
+      };
+    },
+  );
+
+  server.registerTool(
     'upsert_paper',
     {
       title: 'Upsert Paper Document',
@@ -265,6 +656,18 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       },
     },
     async ({ paper }) => {
+      const existing = store.getPaper(paper.paperId);
+      if (existing && existing.sourceType === 'latex') {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Paper "${existing.paperId}" is a live LaTeX project. Refusing to overwrite it with upsert_paper (which would strip LaTeX source spans); use propose_revisions or update_translations instead.`,
+            },
+          ],
+        };
+      }
       const saved = store.upsertPaper(paper as Omit<PaperDocument, 'paperRev' | 'createdAt' | 'updatedAt'>);
       return {
         content: [{ type: 'text', text: `Saved paper ${saved.paperId} (rev ${saved.paperRev}).` }],
@@ -278,15 +681,17 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     {
       title: 'Get Paper Context',
       description:
-        'Read structured English/Chinese text for a paper, optionally filtered by section_id or block_ids, along with note summary.',
+        'Read structured English/Chinese text (and raw LaTeX source + project glossary when available) for a paper, optionally filtered by section_id, chapter_file, or block_ids.',
       inputSchema: {
         paper_id: z.string(),
         section_id: z.string().optional(),
+        chapter_file: z.string().optional().describe('Optional relative .tex chapter file path filter'),
         block_ids: z.array(z.string()).optional(),
         include_notes: z.boolean().optional().default(false),
+        include_raw_tex: z.boolean().optional().default(true),
       },
     },
-    async ({ paper_id, section_id, block_ids, include_notes }) => {
+    async ({ paper_id, section_id, chapter_file, block_ids, include_notes, include_raw_tex }) => {
       const paper = store.getPaper(paper_id);
       if (!paper) {
         return {
@@ -295,13 +700,17 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
         };
       }
       const blockSet = block_ids ? new Set(block_ids) : null;
+      const normChapter = chapter_file ? chapter_file.replace(/\\/g, '/') : null;
       const filteredSections = paper.sections
         .filter((s) => !section_id || s.id === section_id)
         .map((s) => ({
           ...s,
-          blocks: blockSet ? s.blocks.filter((b) => blockSet.has(b.id)) : s.blocks,
+          blocks: s.blocks
+            .filter((b) => !normChapter || (b.sourceSpan?.fileRelPath || s.sourceFile) === normChapter)
+            .filter((b) => !blockSet || blockSet.has(b.id))
+            .map((b) => (include_raw_tex ? b : { ...b, rawTex: undefined })),
         }))
-        .filter((s) => !blockSet || s.blocks.length > 0);
+        .filter((s) => (!blockSet && !normChapter) || s.blocks.length > 0);
 
       const notesFile = include_notes ? store.getNotesFile(paper_id) : null;
 
@@ -312,10 +721,19 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
             text: JSON.stringify(
               {
                 paperId: paper.paperId,
+                sourceType: paper.sourceType || 'pdf',
                 titleEn: paper.titleEn,
                 titleZh: paper.titleZh,
-                abstractEn: !section_id && !blockSet ? paper.abstractEn : undefined,
-                abstractZh: !section_id && !blockSet ? paper.abstractZh : undefined,
+                latex: paper.latex
+                  ? {
+                      projectDir: paper.latex.projectDir,
+                      mainTexRelPath: paper.latex.mainTexRelPath,
+                      chapterFiles: paper.latex.chapterFiles,
+                    }
+                  : undefined,
+                glossary: paper.glossary,
+                abstractEn: !section_id && !blockSet && !normChapter ? paper.abstractEn : undefined,
+                abstractZh: !section_id && !blockSet && !normChapter ? paper.abstractZh : undefined,
                 sections: filteredSections,
                 notes: notesFile?.notes,
               },
@@ -473,12 +891,12 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
   server.registerTool(
     'save_paper_report',
     {
-      title: 'Save Paper Review or Reading Notes Report',
+      title: 'Save Paper Review, Rebuttal, Changelog, or Reading Notes Report',
       description:
-        'Persist a generated peer review or reading-notes summary into the dedicated Reports tab of the Paper Reader UI.',
+        'Persist a generated peer review, reading-notes summary, rebuttal draft, or version changelog into the Reports tab of Paper Reader.',
       inputSchema: {
         paper_id: z.string(),
-        kind: z.enum(['review', 'reading_notes']),
+        kind: z.enum(['review', 'reading_notes', 'rebuttal', 'changelog']),
         title: z.string(),
         content_markdown: z.string(),
       },
@@ -529,7 +947,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     'app_get_paper',
     {
       title: 'App Get Paper',
-      description: 'Fetch full paper document, notes, and reports for a paper.',
+      description: 'Fetch full paper document, notes, reports, proposals, edit history, and compile status.',
       inputSchema: { paper_id: z.string() },
       _meta: APP_ONLY,
     },
@@ -538,15 +956,40 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       if (!paper) {
         return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
       }
+      if (paper.sourceType === 'latex') {
+        workspace.ensureWatching(paper_id);
+      }
       const notesFile = store.getNotesFile(paper_id);
+      const proposalsFile = store.getProposalsFile(paper_id);
+      const editHistory = store.getEditHistory(paper_id);
+      const reviewsFile = store.getReviewsFile(paper_id);
+      const compileState = compiler.getState(paper_id);
+
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           paper,
           notes: notesFile.notes,
           reports: notesFile.reports,
+          proposals: proposalsFile.batches,
+          editHistory: {
+            undoCount: editHistory.undoStack.length,
+            redoCount: editHistory.redoStack.length,
+            recentUndo: editHistory.undoStack.slice(-10).reverse().map((e) => ({
+              id: e.id,
+              timestamp: e.timestamp,
+              summary: e.summary,
+              source: e.source,
+              fileCount: e.edits.length,
+            })),
+          },
+          reviews: sanitizeReviewsForPublic(reviewsFile),
+          compileState,
           paperRev: paper.paperRev,
           notesRev: notesFile.notesRev,
+          proposalsRev: proposalsFile.proposalsRev,
+          historyRev: editHistory.historyRev,
+          reviewsRev: reviewsFile.reviewsRev,
         },
       };
     },
@@ -556,12 +999,20 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     'app_get_figure',
     {
       title: 'App Get Figure',
-      description: 'Load a cropped figure image as base64 data URI.',
+      description: 'Load a cropped PDF figure or local LaTeX figure (PNG/JPG/SVG/vector PDF) as base64 data URI.',
       inputSchema: { paper_id: z.string(), image_file: z.string() },
       _meta: APP_ONLY,
     },
     async ({ paper_id, image_file }) => {
-      const fig = store.readFigureBase64(paper_id, image_file);
+      let fig: { mimeType: string; base64: string } | null = null;
+      if (image_file.startsWith('latex-fig:')) {
+        const paper = store.getPaper(paper_id);
+        if (paper) {
+          fig = await readLatexFigureBase64(store, pluginRoot, paper, image_file.slice('latex-fig:'.length));
+        }
+      } else {
+        fig = store.readFigureBase64(paper_id, image_file);
+      }
       if (!fig) {
         return { isError: true, content: [{ type: 'text', text: `Figure not found: ${image_file}` }] };
       }
@@ -576,34 +1027,1202 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     'app_poll_updates',
     {
       title: 'App Poll Updates',
-      description: 'Check if paperRev or notesRev changed on disk (e.g. Agent wrote back replies or translations).',
+      description: 'Check if paper, notes, proposals, edit history, reviews, or compile status changed.',
       inputSchema: {
         paper_id: z.string(),
         known_paper_rev: z.number(),
         known_notes_rev: z.number(),
+        known_proposals_rev: z.number().optional().default(0),
+        known_history_rev: z.number().optional().default(0),
+        known_reviews_rev: z.number().optional().default(0),
       },
       _meta: APP_ONLY,
     },
-    async ({ paper_id, known_paper_rev, known_notes_rev }) => {
+    async ({
+      paper_id,
+      known_paper_rev,
+      known_notes_rev,
+      known_proposals_rev,
+      known_history_rev,
+      known_reviews_rev,
+    }) => {
       const revs = store.getRevisions(paper_id);
       const paperChanged = revs.paperRev !== known_paper_rev;
       const notesChanged = revs.notesRev !== known_notes_rev;
+      const proposalsChanged = revs.proposalsRev !== known_proposals_rev;
+      const historyChanged = revs.historyRev !== known_history_rev;
+      const reviewsChanged = revs.reviewsRev !== known_reviews_rev;
+
       const paper = paperChanged ? store.getPaper(paper_id) : undefined;
       const notesFile = notesChanged ? store.getNotesFile(paper_id) : undefined;
+      const proposalsFile = proposalsChanged ? store.getProposalsFile(paper_id) : undefined;
+      const historyFile = historyChanged ? store.getEditHistory(paper_id) : undefined;
+      const reviewsFile = reviewsChanged ? store.getReviewsFile(paper_id) : undefined;
+      const compileState = compiler.getState(paper_id);
+
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           paperChanged,
           notesChanged,
+          proposalsChanged,
+          historyChanged,
+          reviewsChanged,
           paperRev: revs.paperRev,
           notesRev: revs.notesRev,
+          proposalsRev: revs.proposalsRev,
+          historyRev: revs.historyRev,
+          reviewsRev: revs.reviewsRev,
           paper,
           notes: notesFile?.notes,
           reports: notesFile?.reports,
+          proposals: proposalsFile?.batches,
+          editHistory: historyFile
+            ? {
+                undoCount: historyFile.undoStack.length,
+                redoCount: historyFile.redoStack.length,
+                recentUndo: historyFile.undoStack.slice(-10).reverse().map((e) => ({
+                  id: e.id,
+                  timestamp: e.timestamp,
+                  summary: e.summary,
+                  source: e.source,
+                  fileCount: e.edits.length,
+                })),
+              }
+            : undefined,
+          reviews: reviewsFile ? sanitizeReviewsForPublic(reviewsFile) : undefined,
+          compileState,
         },
       };
     },
   );
+
+  // ---------- LaTeX Project Import / Reload / Edit / Undo ----------
+
+  server.registerTool(
+    'app_import_latex_project',
+    {
+      title: 'App Import LaTeX Project',
+      description: 'Import a multi-file LaTeX paper directory directly from the UI.',
+      inputSchema: {
+        project_dir: z.string(),
+        main_tex: z.string().optional(),
+        title_en: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ project_dir, main_tex, title_en }) => {
+      const { paper, parsed } = await importLatexProjectInternal({
+        projectDir: project_dir,
+        mainTexRelPath: main_tex,
+        titleEn: title_en,
+      });
+      const library = store.listPapers();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper,
+          chapterFiles: parsed.chapterFiles,
+          library,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_reload_latex',
+    {
+      title: 'App Reload LaTeX',
+      description: 'Manually re-parse a LaTeX project from disk.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const paper = await workspace.reparseLatexPaper(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { paper, paperRev: paper.paperRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_edit_block_tex',
+    {
+      title: 'App Edit Block LaTeX Source',
+      description: 'Directly edit a single block’s raw LaTeX source, write back atomically to disk, and push to persistent undo history.',
+      inputSchema: {
+        paper_id: z.string(),
+        block_id: z.string(),
+        expected_before_raw_tex: z.string().optional(),
+        new_raw_tex: z.string(),
+        new_zh: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, block_id, expected_before_raw_tex, new_raw_tex, new_zh }) => {
+      const paper = store.getPaper(paper_id);
+      if (!paper) return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
+      const loc = findBlockLocation(paper, block_id);
+      if (!loc || !loc.block.sourceSpan || loc.block.rawTex === undefined) {
+        return { isError: true, content: [{ type: 'text', text: `Block ${block_id} is not mapped to a .tex source span` }] };
+      }
+      const res = await workspace.applyLatexEdits(
+        paper_id,
+        [
+          {
+            fileRelPath: loc.block.sourceSpan.fileRelPath,
+            blockId: block_id,
+            expectedBeforeRawTex: expected_before_raw_tex !== undefined ? expected_before_raw_tex : loc.block.rawTex,
+            newRawTex: new_raw_tex,
+            afterZh: new_zh,
+          },
+        ],
+        {
+          summary: `手改源码 (${loc.section.titleEn})`,
+          source: 'manual',
+        },
+      );
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: res.error || 'Write-back failed' }] };
+      }
+      const hist = store.getEditHistory(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper: res.paper,
+          paperRev: res.paper?.paperRev,
+          historyRev: hist.historyRev,
+          undoCount: hist.undoStack.length,
+          redoCount: hist.redoStack.length,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_undo_edit',
+    {
+      title: 'App Undo LaTeX Edit',
+      description: 'Undo the most recent write-back edit to .tex files using persistent edit history.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = await workspace.undoLastEdit(paper_id);
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: res.error || 'Undo failed' }] };
+      }
+      const hist = store.getEditHistory(paper_id);
+      const propFile = store.getProposalsFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper: res.paper,
+          paperRev: res.paper?.paperRev,
+          proposals: propFile.batches,
+          proposalsRev: propFile.proposalsRev,
+          historyRev: hist.historyRev,
+          undoCount: hist.undoStack.length,
+          redoCount: hist.redoStack.length,
+          undoneSummary: res.historyEntry?.summary,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_redo_edit',
+    {
+      title: 'App Redo LaTeX Edit',
+      description: 'Redo a previously undone write-back edit.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = await workspace.redoLastEdit(paper_id);
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: res.error || 'Redo failed' }] };
+      }
+      const hist = store.getEditHistory(paper_id);
+      const propFile = store.getProposalsFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper: res.paper,
+          paperRev: res.paper?.paperRev,
+          proposals: propFile.batches,
+          proposalsRev: propFile.proposalsRev,
+          historyRev: hist.historyRev,
+          undoCount: hist.undoStack.length,
+          redoCount: hist.redoStack.length,
+          redoneSummary: res.historyEntry?.summary,
+        },
+      };
+    },
+  );
+
+  // ---------- Proposals Actions ----------
+
+  server.registerTool(
+    'app_select_proposal_variant',
+    {
+      title: 'App Select Proposal Variant',
+      description: 'Switch the active candidate variant tab on a multi-variant proposal batch.',
+      inputSchema: { paper_id: z.string(), batch_id: z.string(), variant_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, batch_id, variant_id }) => {
+      const file = store.selectProposalVariant(paper_id, batch_id, variant_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { proposals: file.batches, proposalsRev: file.proposalsRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_accept_proposal_hunk',
+    {
+      title: 'App Accept Proposal Hunk',
+      description: 'Accept one proposal hunk: write back to .tex (or update PDF doc), sync proposedZh, and record in undo history.',
+      inputSchema: {
+        paper_id: z.string(),
+        batch_id: z.string(),
+        variant_id: z.string(),
+        hunk_id: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, batch_id, variant_id, hunk_id }) => {
+      const paper = store.getPaper(paper_id);
+      if (!paper) return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
+      const propFile = store.getProposalsFile(paper_id);
+      const batch = propFile.batches.find((b) => b.id === batch_id);
+      const variant = batch?.variants.find((v) => v.id === variant_id);
+      const hunk = variant?.hunks.find((h) => h.id === hunk_id);
+      if (!batch || !variant || !hunk) {
+        return { isError: true, content: [{ type: 'text', text: 'Proposal hunk not found' }] };
+      }
+
+      let updatedPaper = paper;
+      if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
+        const loc = findBlockLocation(paper, hunk.blockId);
+        const fileRelPath = hunk.fileRelPath || loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile;
+        const expectedBefore = hunk.originalTex || loc?.block.rawTex || '';
+        if (!fileRelPath) {
+          return { isError: true, content: [{ type: 'text', text: `Cannot locate .tex file for block ${hunk.blockId}` }] };
+        }
+        const applied = await workspace.applyLatexEdits(
+          paper_id,
+          [
+            {
+              fileRelPath,
+              blockId: hunk.blockId,
+              expectedBeforeRawTex: expectedBefore,
+              newRawTex: hunk.proposedTex,
+              afterZh: hunk.proposedZh,
+            },
+          ],
+          {
+            summary: `接受提案：${batch.title}${hunk.reason ? ` (${hunk.reason})` : ''}`,
+            source: 'proposal',
+            proposalBatchId: batch.id,
+            proposalVariantId: variant.id,
+            proposalHunkIds: [hunk.id],
+            hunkId: hunk.id,
+          },
+        );
+        if (!applied.ok) {
+          return { isError: true, content: [{ type: 'text', text: applied.error || 'Failed to apply hunk' }] };
+        }
+        updatedPaper = applied.paper!;
+      } else {
+        // Non-LaTeX document: apply directly in stored PaperDocument
+        const loc = findBlockLocation(paper, hunk.blockId);
+        if (loc) {
+          loc.block.en = hunk.proposedEn || cleanLatexToReadable(hunk.proposedTex);
+          if (hunk.proposedZh) {
+            loc.block.zh = hunk.proposedZh;
+            loc.block.zhStale = false;
+          }
+          updatedPaper = store.upsertPaper(paper);
+        }
+      }
+
+      const nextProps = store.updateProposalHunkStatus(paper_id, batch_id, variant_id, hunk_id, 'accepted');
+      const hist = store.getEditHistory(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper: updatedPaper,
+          paperRev: updatedPaper.paperRev,
+          proposals: nextProps.batches,
+          proposalsRev: nextProps.proposalsRev,
+          historyRev: hist.historyRev,
+          undoCount: hist.undoStack.length,
+          redoCount: hist.redoStack.length,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_accept_proposal_batch',
+    {
+      title: 'App Accept Entire Proposal Batch',
+      description: 'Atomically accept all remaining pending hunks in the active variant of a proposal batch as one undoable edit.',
+      inputSchema: { paper_id: z.string(), batch_id: z.string(), variant_id: z.string().optional() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, batch_id, variant_id }) => {
+      const paper = store.getPaper(paper_id);
+      if (!paper) return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
+      const propFile = store.getProposalsFile(paper_id);
+      const batch = propFile.batches.find((b) => b.id === batch_id);
+      if (!batch) return { isError: true, content: [{ type: 'text', text: 'Proposal batch not found' }] };
+      const vId = variant_id || batch.activeVariantId;
+      const variant = batch.variants.find((v) => v.id === vId) || batch.variants[0];
+      if (!variant) return { isError: true, content: [{ type: 'text', text: 'Variant not found' }] };
+
+      const pending = variant.hunks.filter((h) => h.status === 'pending');
+      if (pending.length === 0) {
+        const hist = store.getEditHistory(paper_id);
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: {
+            paper,
+            paperRev: paper.paperRev,
+            proposals: propFile.batches,
+            proposalsRev: propFile.proposalsRev,
+            historyRev: hist.historyRev,
+            undoCount: hist.undoStack.length,
+            redoCount: hist.redoStack.length,
+          },
+        };
+      }
+
+      let updatedPaper = paper;
+      if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
+        const edits: LatexEditSpec[] = [];
+        for (const h of pending) {
+          const loc = findBlockLocation(paper, h.blockId);
+          const fileRelPath = h.fileRelPath || loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile;
+          if (!fileRelPath) {
+            return { isError: true, content: [{ type: 'text', text: `Cannot locate .tex file for block ${h.blockId}` }] };
+          }
+          edits.push({
+            fileRelPath,
+            blockId: h.blockId,
+            expectedBeforeRawTex: h.originalTex || loc?.block.rawTex || '',
+            newRawTex: h.proposedTex,
+            afterZh: h.proposedZh,
+          });
+        }
+        const applied = await workspace.applyLatexEdits(paper_id, edits, {
+          summary: `批量接受提案：${batch.title} (${pending.length} 处)`,
+          source: 'proposal',
+          proposalBatchId: batch.id,
+          proposalVariantId: variant.id,
+          proposalHunkIds: pending.map((h) => h.id),
+        });
+        if (!applied.ok) {
+          return { isError: true, content: [{ type: 'text', text: applied.error || 'Batch apply failed' }] };
+        }
+        updatedPaper = applied.paper!;
+      } else {
+        for (const h of pending) {
+          const loc = findBlockLocation(paper, h.blockId);
+          if (loc) {
+            loc.block.en = h.proposedEn || cleanLatexToReadable(h.proposedTex);
+            if (h.proposedZh) {
+              loc.block.zh = h.proposedZh;
+              loc.block.zhStale = false;
+            }
+          }
+        }
+        updatedPaper = store.upsertPaper(paper);
+      }
+
+      let nextProps = propFile;
+      for (const h of pending) {
+        nextProps = store.updateProposalHunkStatus(paper_id, batch_id, variant.id, h.id, 'accepted');
+      }
+      const hist = store.getEditHistory(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          paper: updatedPaper,
+          paperRev: updatedPaper.paperRev,
+          proposals: nextProps.batches,
+          proposalsRev: nextProps.proposalsRev,
+          historyRev: hist.historyRev,
+          undoCount: hist.undoStack.length,
+          redoCount: hist.redoStack.length,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_dismiss_proposal_hunk',
+    {
+      title: 'App Dismiss Proposal Hunk',
+      description: 'Dismiss a single proposal hunk without modifying source files.',
+      inputSchema: { paper_id: z.string(), batch_id: z.string(), variant_id: z.string(), hunk_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, batch_id, variant_id, hunk_id }) => {
+      const next = store.updateProposalHunkStatus(paper_id, batch_id, variant_id, hunk_id, 'dismissed');
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { proposals: next.batches, proposalsRev: next.proposalsRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_dismiss_proposal_batch',
+    {
+      title: 'App Dismiss Proposal Batch',
+      description: 'Dismiss an entire proposal batch without modifying source files.',
+      inputSchema: { paper_id: z.string(), batch_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, batch_id }) => {
+      const next = store.dismissProposalBatch(paper_id, batch_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { proposals: next.batches, proposalsRev: next.proposalsRev },
+      };
+    },
+  );
+
+  // ---------- Git-First Versioning, Diff & Revised .tex Export ----------
+
+  server.registerTool(
+    'app_list_versions',
+    {
+      title: 'App List Versions',
+      description: 'List working tree, Git tags, recent Git commits, and local snapshots for a paper.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = await versionManager.listVersions(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_create_version',
+    {
+      title: 'App Create Version Tag / Snapshot',
+      description:
+        'Create a named version checkpoint (scoped .tex/.bib git commit + git tag + silent zh-cache, or local snapshot fallback).',
+      inputSchema: {
+        paper_id: z.string(),
+        tag_name: z.string(),
+        message: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, tag_name, message }) => {
+      const res = await versionManager.createVersionTag(paper_id, tag_name, message);
+      const list = await versionManager.listVersions(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ...res, versions: list.versions, isGitRepo: list.isGitRepo },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_compare_versions',
+    {
+      title: 'App Compare Versions',
+      description: 'Compare baseline version against target version and return aligned block pairs with word-level diff tokens.',
+      inputSchema: {
+        paper_id: z.string(),
+        base_ref: z.string(),
+        target_ref: z.string().optional().default('working'),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, base_ref, target_ref }) => {
+      const res = await versionManager.compareVersions(paper_id, base_ref, target_ref);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          baseRefId: res.baseRefId,
+          targetRefId: res.targetRefId,
+          stats: res.stats,
+          pairs: res.pairs,
+          baseTitleEn: res.baseDoc.titleEn,
+          targetTitleEn: res.targetDoc.titleEn,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_get_version_doc',
+    {
+      title: 'App Get Document At Version',
+      description: 'Fetch a full PaperDocument rendered at a specific historical version ref (for single-version inspection).',
+      inputSchema: { paper_id: z.string(), ref_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, ref_id }) => {
+      const doc = await versionManager.loadDocumentAtVersion(paper_id, ref_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { refId: ref_id, paper: doc },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_export_revised_latex',
+    {
+      title: 'App Export Revised Highlight LaTeX',
+      description: 'Export latexdiff-style blue-addition / red-strikethrough .tex files between two versions.',
+      inputSchema: {
+        paper_id: z.string(),
+        base_ref: z.string(),
+        target_ref: z.string().optional().default('working'),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, base_ref, target_ref }) => {
+      const res = await versionManager.exportRevisedLatex(paper_id, base_ref, target_ref);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  // ---------- LaTeX Compilation (Explicit Recipes) ----------
+
+  server.registerTool(
+    'app_start_compile',
+    {
+      title: 'App Start LaTeX Compile',
+      description: 'Start asynchronous LaTeX compilation using an explicit recipe (and remember it as project default).',
+      inputSchema: {
+        paper_id: z.string(),
+        recipe: CompileRecipeSchema.optional(),
+        custom_command: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, recipe, custom_command }) => {
+      const state = compiler.startCompile(paper_id, {
+        recipe: recipe as CompileRecipeId | undefined,
+        customCommand: custom_command,
+      });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { compileState: state },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_get_compile_status',
+    {
+      title: 'App Get Compile Status',
+      description: 'Fetch live LaTeX compilation progress, parsed error/warning list, and PDF page count.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { compileState: compiler.getState(paper_id) },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_cancel_compile',
+    {
+      title: 'App Cancel LaTeX Compile',
+      description: 'Terminate the currently running LaTeX compiler process.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = compiler.cancelCompile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_clean_aux',
+    {
+      title: 'App Clean LaTeX Aux Files',
+      description: 'Remove temporary LaTeX build artifacts (.aux, .log, .bbl, .out, .synctex.gz, etc.).',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = compiler.cleanAuxFiles(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_open_compiled_pdf',
+    {
+      title: 'App Open Compiled PDF',
+      description: 'Open the compiled PDF in the OS default PDF viewer.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const res = compiler.openCompiledPdf(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  // ---------- Deadlines & Glossary ----------
+
+  server.registerTool(
+    'app_save_deadlines',
+    {
+      title: 'App Save Submission Deadlines',
+      description: 'Persist abstract and full-paper submission deadlines (AoE or Beijing time).',
+      inputSchema: { paper_id: z.string(), deadlines: DeadlineConfigSchema },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, deadlines }) => {
+      const paper = store.updatePaperMetadata(paper_id, { deadlines: deadlines as DeadlineConfig });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { paper, paperRev: paper.paperRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_save_glossary',
+    {
+      title: 'App Save Project Glossary / Style Rules',
+      description: 'Persist project-level terminology and writing style rules.',
+      inputSchema: { paper_id: z.string(), glossary: GlossaryConfigSchema },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, glossary }) => {
+      const paper = store.updatePaperMetadata(paper_id, { glossary: glossary as ProjectGlossary });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { paper, paperRev: paper.paperRev },
+      };
+    },
+  );
+
+  // ---------- Local Antigravity Writing Skills Discovery & Global Bindings ----------
+
+  server.registerTool(
+    'app_list_local_skills',
+    {
+      title: 'App List Local Antigravity Skills',
+      description: 'Discover locally installed project/workspace, global, and plugin skills (SKILL.md) plus global bindings.',
+      inputSchema: { paper_id: z.string().optional() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const paper = paper_id ? store.getPaper(paper_id) : null;
+      const projectDir = paper?.latex?.projectDir || null;
+      const skills = discoverLocalSkills(projectDir);
+      const settings = store.getSettings();
+      const hasGlobal =
+        (settings.skillBindings?.agentSkills?.length || 0) > 0 ||
+        (settings.skillBindings?.externalSkills?.length || 0) > 0;
+      const bindings: SkillBindingsConfig = hasGlobal
+        ? settings.skillBindings
+        : paper?.skillBindings || { agentSkills: [], externalSkills: [] };
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { skills, bindings, settings },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_save_skill_bindings',
+    {
+      title: 'App Save Global Writing Skill Bindings',
+      description: 'Persist separately selected Main-Agent skills and External-LLM skills globally across writing projects.',
+      inputSchema: { paper_id: z.string().optional(), skill_bindings: SkillBindingsSchema },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, skill_bindings }) => {
+      const savedSettings = store.saveSettings({
+        skillBindings: {
+          agentSkills: skill_bindings.agentSkills || [],
+          externalSkills: skill_bindings.externalSkills || [],
+        },
+      });
+      // Clear any legacy per-paper skillBindings on the active paper so global settings remain the single source of truth
+      let updatedPaper: PaperDocument | undefined;
+      if (paper_id) {
+        const existing = store.getPaper(paper_id);
+        if (existing?.skillBindings) {
+          updatedPaper = store.updatePaperMetadata(paper_id, {
+            skillBindings: { agentSkills: [], externalSkills: [] },
+          });
+        }
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          settings: savedSettings,
+          bindings: savedSettings.skillBindings,
+          paper: updatedPaper,
+          paperRev: updatedPaper?.paperRev,
+        },
+      };
+    },
+  );
+
+  // ---------- Stage 2: External LLM Profiles, Peer Review, Fast Translation, PaperReview.ai & Linter ----------
+
+  server.registerTool(
+    'app_list_llm_profiles',
+    {
+      title: 'App List LLM Profiles & Review Presets',
+      description: 'Return own profiles + read-only synced code-reviewer profiles (secrets masked), plus venue and style templates.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      const info = profileManager.listPublicProfiles();
+      const settings = store.getSettings();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          ...info,
+          venues: [...BUILTIN_VENUES],
+          templates: reviewEngine.getAllTemplates(),
+          settings,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_save_llm_profile',
+    {
+      title: 'App Save Standalone LLM Profile',
+      description: 'Create or update a Paper Reader standalone LLM profile (secrets stored locally with 0600 permissions).',
+      inputSchema: {
+        profile: z.object({
+          id: z.string().optional(),
+          name: z.string(),
+          protocol: z.enum(['openai_chat', 'openai_responses', 'anthropic_messages']).default('openai_chat'),
+          base_url: z.string(),
+          api_key: z.string().optional(),
+          model: z.string(),
+          reasoning_effort: z.enum(['default', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+          thinking_budget_tokens: z.number().nullable().optional(),
+          proxy_mode: z.enum(['system', 'direct', 'custom']).optional().default('system'),
+          proxy_url: z.string().optional(),
+          max_tokens: z.number().optional(),
+          timeout_ms: z.number().optional(),
+        }),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ profile }) => {
+      const saved = profileManager.saveOwnProfile({
+        ...profile,
+        protocol: profile.protocol as ApiProtocol,
+        proxy_mode: profile.proxy_mode as ProxyMode,
+        reasoning_effort: profile.reasoning_effort as ReasoningEffort | undefined,
+      });
+      const info = profileManager.listPublicProfiles();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { saved, ...info },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_delete_llm_profile',
+    {
+      title: 'App Delete Standalone LLM Profile',
+      description: 'Delete a standalone Paper Reader LLM profile (synced code-reviewer profiles are read-only).',
+      inputSchema: { profile_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ profile_id }) => {
+      const deleted = profileManager.deleteOwnProfile(profile_id);
+      const info = profileManager.listPublicProfiles();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { deleted, ...info },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_test_llm_profile',
+    {
+      title: 'App Test LLM Profile Connectivity',
+      description: 'Send a lightweight connectivity test request using an own or synced code-reviewer LLM profile.',
+      inputSchema: { profile_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ profile_id }) => {
+      const resolved = profileManager.resolveProfileById(profile_id);
+      if (!resolved) {
+        return { isError: true, content: [{ type: 'text', text: `Profile not found: ${profile_id}` }] };
+      }
+      const res = await testLlmProfile(resolved.profile);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_fetch_llm_models',
+    {
+      title: 'App Fetch LLM Models',
+      description: 'Query GET /models on a profile endpoint to list available model IDs.',
+      inputSchema: { profile_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ profile_id }) => {
+      const resolved = profileManager.resolveProfileById(profile_id);
+      if (!resolved) {
+        return { isError: true, content: [{ type: 'text', text: `Profile not found: ${profile_id}` }] };
+      }
+      const models = await fetchLlmModels(resolved.profile);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { models },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_save_review_template',
+    {
+      title: 'App Save Custom Review Style Template',
+      description: 'Save or delete a reusable custom reviewer prompt template.',
+      inputSchema: {
+        action: z.enum(['save', 'delete']).default('save'),
+        template: z
+          .object({
+            id: z.string().optional(),
+            name: z.string(),
+            venue: z.string(),
+            style: z.string(),
+            systemPrompt: z.string(),
+          })
+          .optional(),
+        template_id: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ action, template, template_id }) => {
+      const settings = store.getSettings();
+      let list: ReviewTemplate[] = [...(settings.customReviewTemplates || [])];
+      if (action === 'delete' && template_id) {
+        list = list.filter((t) => t.id !== template_id);
+      } else if (action === 'save' && template) {
+        const id = template.id || `tpl_usr_${Date.now().toString(36)}`;
+        const rec: ReviewTemplate = { ...template, id, builtIn: false };
+        const idx = list.findIndex((t) => t.id === id);
+        if (idx >= 0) list[idx] = rec;
+        else list.push(rec);
+      }
+      const saved = store.saveSettings({ customReviewTemplates: list });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { settings: saved, templates: reviewEngine.getAllTemplates() },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_run_external_review',
+    {
+      title: 'App Run External LLM Peer Review',
+      description: 'Start an asynchronous venue-calibrated external LLM peer review (optional inline revision proposals).',
+      inputSchema: {
+        paper_id: z.string(),
+        profile_id: z.string().optional(),
+        venue: z.string(),
+        style: z.string().optional(),
+        template_id: z.string().optional(),
+        extra_instructions: z.string().optional(),
+        scope: z.enum(['whole_paper', 'chapter', 'section', 'blocks']).default('whole_paper'),
+        chapter_file: z.string().optional(),
+        section_id: z.string().optional(),
+        block_ids: z.array(z.string()).optional(),
+        include_proposals: z.boolean().optional().default(false),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      const run = reviewEngine.startExternalReview({
+        paperId: args.paper_id,
+        profileId: args.profile_id,
+        venue: args.venue,
+        style: args.style,
+        templateId: args.template_id,
+        extraInstructions: args.extra_instructions,
+        scope: args.scope,
+        chapterFile: args.chapter_file,
+        sectionId: args.section_id,
+        blockIds: args.block_ids,
+        includeProposals: args.include_proposals,
+      });
+      const file = store.getReviewsFile(args.paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          run,
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_import_pasted_review',
+    {
+      title: 'App Import Pasted Peer Review',
+      description: 'Parse pasted OpenReview / EasyChair / HotCRP / PaperReview.ai text into structured collapsible review items.',
+      inputSchema: {
+        paper_id: z.string(),
+        title: z.string(),
+        raw_text: z.string(),
+        venue: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, title, raw_text, venue }) => {
+      const run = reviewEngine.importPastedReview(paper_id, title, raw_text, venue);
+      const file = store.getReviewsFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          run,
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_add_paperreview_token',
+    {
+      title: 'App Track PaperReview.ai Access Token',
+      description: 'Persist a PaperReview.ai token/URL and start gentle background polling until the review JSON is ready.',
+      inputSchema: {
+        paper_id: z.string(),
+        token_or_url: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, token_or_url }) => {
+      const job = reviewEngine.addPaperReviewToken(paper_id, token_or_url);
+      const file = store.getReviewsFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          job: sanitizePaperReviewJob(job),
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_check_paperreview_now',
+    {
+      title: 'App Check PaperReview.ai Job Now',
+      description: 'Immediately poll a PaperReview.ai job once.',
+      inputSchema: { paper_id: z.string(), job_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, job_id }) => {
+      const job = await reviewEngine.checkPaperReviewJobNow(paper_id, job_id);
+      const file = store.getReviewsFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          job: sanitizePaperReviewJob(job),
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_update_review_disposition',
+    {
+      title: 'App Update Review Item Disposition',
+      description: 'Update disposition status (pending / proposal_linked / resolved / wont_fix) and optional note on a review item.',
+      inputSchema: {
+        paper_id: z.string(),
+        item_id: z.string(),
+        disposition: z.enum(['pending', 'proposal_linked', 'resolved', 'wont_fix']),
+        disposition_note: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, item_id, disposition, disposition_note }) => {
+      const file = store.updateReviewItemDisposition(
+        paper_id,
+        item_id,
+        disposition as ReviewDisposition,
+        disposition_note,
+      );
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_delete_review_run',
+    {
+      title: 'App Delete Review Run',
+      description: 'Remove a review run and its parsed items.',
+      inputSchema: { paper_id: z.string(), run_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, run_id }) => {
+      const file = store.deleteReviewRun(paper_id, run_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          reviews: sanitizeReviewsForPublic(file),
+          reviewsRev: file.reviewsRev,
+        },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_generate_rebuttal',
+    {
+      title: 'App Generate Rebuttal Markdown',
+      description: 'Generate a structured Response-to-Reviewers / Rebuttal report from tracked review items and linked proposals.',
+      inputSchema: { paper_id: z.string(), run_id: z.string().optional() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, run_id }) => {
+      const res = reviewEngine.generateRebuttalReport(paper_id, run_id);
+      const notesFile = store.getNotesFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ...res, reports: notesFile.reports, notesRev: notesFile.notesRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_generate_changelog',
+    {
+      title: 'App Generate Version Revision Changelog',
+      description: 'Generate a structured Markdown changelog summarizing modifications between two paper versions.',
+      inputSchema: {
+        paper_id: z.string(),
+        base_ref: z.string(),
+        target_ref: z.string().optional().default('working'),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, base_ref, target_ref }) => {
+      const res = await reviewEngine.generateChangelogReport(paper_id, base_ref, target_ref);
+      const notesFile = store.getNotesFile(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ...res, reports: notesFile.reports, notesRev: notesFile.notesRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_run_external_translate',
+    {
+      title: 'App Run Dedicated External Fast Translation',
+      description: 'Translate untranslated/stale blocks progressively using the configured external lightweight translation API profile.',
+      inputSchema: {
+        paper_id: z.string(),
+        profile_id: z.string().optional(),
+        section_id: z.string().optional(),
+        block_ids: z.array(z.string()).optional(),
+        only_untranslated_or_stale: z.boolean().optional().default(true),
+      },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, profile_id, section_id, block_ids, only_untranslated_or_stale }) => {
+      const result = await reviewEngine.runExternalTranslation({
+        paperId: paper_id,
+        profileId: profile_id,
+        sectionId: section_id,
+        blockIds: block_ids,
+        onlyUntranslatedOrStale: only_untranslated_or_stale,
+      });
+      const paper = store.getPaper(paper_id);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ...result, paper, paperRev: paper?.paperRev },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_run_lint',
+    {
+      title: 'App Run Zero-LLM Static LaTeX Linter',
+      description: 'Scan all .tex/.bib files for dangling \\ref/\\cite, inconsistent abbreviations, TODO markers, and leftover red draft markup.',
+      inputSchema: { paper_id: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id }) => {
+      const paper = store.getPaper(paper_id);
+      if (!paper) return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
+      const issues = runLatexStaticLint(paper);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { issues, count: issues.length },
+      };
+    },
+  );
+
+  // ---------- Existing Notes / Settings / Reports / Library Tools ----------
 
   server.registerTool(
     'app_save_note',
@@ -660,13 +2279,18 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     'app_save_settings',
     {
       title: 'App Save Settings',
-      description: 'Persist custom tags and reader UI preferences.',
+      description: 'Persist global custom tags, translation channel, writing skills, global glossary, and reader UI preferences.',
       inputSchema: {
         settings: z.object({
           tags: z.array(TagDefSchema).optional(),
           defaultViewMode: z.enum(['bilingual', 'zh', 'en']).optional(),
           defaultBackgroundAsk: z.boolean().optional(),
           fontSizePx: z.number().optional(),
+          translationEngine: z.enum(['agent_flash', 'external_api', 'agent_main']).optional(),
+          reviewProfileId: z.string().nullable().optional(),
+          translationProfileId: z.string().nullable().optional(),
+          globalGlossary: GlossaryConfigSchema.optional(),
+          skillBindings: SkillBindingsSchema.optional(),
         }),
       },
       _meta: APP_ONLY,
@@ -684,12 +2308,12 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     'app_save_report',
     {
       title: 'App Save Report',
-      description: 'Save or update a review/reading-notes report from the UI.',
+      description: 'Save or update a review/reading-notes/rebuttal/changelog report from the UI.',
       inputSchema: {
         paper_id: z.string(),
         report: z.object({
           id: z.string().optional(),
-          kind: z.enum(['review', 'reading_notes']),
+          kind: z.enum(['review', 'reading_notes', 'rebuttal', 'changelog']),
           title: z.string(),
           contentMarkdown: z.string(),
         }),
@@ -731,6 +2355,8 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       _meta: APP_ONLY,
     },
     async ({ paper_id }) => {
+      workspace.stopWatching(paper_id);
+      reviewEngine.cancelPaperJobs(paper_id);
       const deleted = store.deletePaper(paper_id);
       const library = store.listPapers();
       return {

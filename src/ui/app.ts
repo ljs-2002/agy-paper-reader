@@ -5,32 +5,88 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import {
+  BoundSkillRef,
+  COMPILE_RECIPE_LABELS,
+  CompileJobState,
+  CompileRecipeId,
   ContentBlock,
   DEFAULT_SETTINGS,
   DEFAULT_TAGS,
+  DeadlineConfig,
+  DiffBlockPair,
+  DiffMode,
   HighlightAnchor,
+  InstalledSkillInfo,
+  LintIssue,
+  LlmProfilePublic,
   NoteRecord,
   PaperDocument,
+  PaperReviewAiJob,
   PaperSummary,
+  ProjectGlossary,
+  ProposalBatch,
   ReaderSettings,
   ReportRecord,
+  ReviewDisposition,
+  ReviewItem,
+  ReviewRunRecord,
+  ReviewTemplate,
   Section,
+  SkillBindingsConfig,
   TagColor,
   TagDef,
+  TranslationEngineMode,
+  VersionRef,
+  ViewMode,
 } from '../shared/types.js';
+import {
+  formatBeijingTime,
+  parseDeadlineInputToUtcIso,
+  renderCompileDropdownMenu,
+  renderDiffView,
+  renderInlineProposalsForBlock,
+  renderProposalStickyBar,
+  renderWritingSubbar,
+} from './diffAndProposals.js';
+import { renderAcademicText, renderEquationBlock } from './latexRender.js';
 import { escHtml, renderMarkdown } from './markdown.js';
+import {
+  renderApiAndTranslationModalBody,
+  renderExternalReviewLauncherModalBody,
+  renderLintDrawerTab,
+  renderReviewsDrawerTab,
+} from './stage2Panels.js';
 
-const app = new App({ name: 'Paper Reader', version: '0.1.0' }, {});
+const app = new App({ name: 'Paper Reader', version: '0.2.0' }, {});
 
+type WorkspaceMode = 'read' | 'write';
 type ActiveTab = 'reader' | 'reports' | 'library';
-type ViewMode = 'bilingual' | 'zh' | 'en';
+type SettingsSection = 'api' | 'skills' | 'glossary' | 'tags';
+type DrawerTab = 'notes' | 'reviews' | 'lint';
+
+interface UndoSummaryItem {
+  id: string;
+  timestamp: string;
+  summary: string;
+  source: string;
+  fileCount: number;
+}
 
 interface UiState {
+  workspaceMode: WorkspaceMode;
+  lastReadPaperId: string | null;
+  lastWritePaperId: string | null;
   tab: ActiveTab;
+  settingsModalOpen: boolean;
+  settingsSection: SettingsSection;
+  editingLlmProfileId: string | null;
+  llmProfilesLoaded: boolean;
+  skillsLoaded: boolean;
   viewMode: ViewMode;
   fontSizePx: number;
   tocOpen: boolean;
   drawerOpen: boolean;
+  drawerTab: DrawerTab;
   backgroundAsk: boolean;
   settings: ReaderSettings;
   library: PaperSummary[];
@@ -38,8 +94,41 @@ interface UiState {
   paper: PaperDocument | null;
   notes: NoteRecord[];
   reports: ReportRecord[];
+  proposals: ProposalBatch[];
+  reviews: {
+    runs: ReviewRunRecord[];
+    items: ReviewItem[];
+    paperReviewJobs: PaperReviewAiJob[];
+  };
   paperRev: number;
   notesRev: number;
+  proposalsRev: number;
+  historyRev: number;
+  reviewsRev: number;
+  undoCount: number;
+  redoCount: number;
+  recentUndo: UndoSummaryItem[];
+  versions: VersionRef[];
+  isGitRepo: boolean;
+  baseRef: string;
+  targetRef: string;
+  historicalTargetDoc: PaperDocument | null;
+  diffMode: DiffMode;
+  diffOnlyChanged: boolean;
+  diffPairs: DiffBlockPair[];
+  diffStats: { modified: number; added: number; removed: number; unchanged: number } | null;
+  loadingDiff: boolean;
+  focusChapterFile: string | null;
+  editingTexBlockId: string | null;
+  editingTexOriginalRaw: string;
+  editingTexDraftRaw: string;
+  editingTexOriginalZh: string;
+  editingTexDraftZh: string;
+  savingTexBlock: boolean;
+  expandedProposalIds: Set<string>;
+  activeProposalCycleIdx: number;
+  compileState: CompileJobState | null;
+  compileMenuOpen: boolean;
   filterTag: string;
   filterStatus: 'all' | 'unanswered' | 'answered';
   appendTargetNoteId: string | null;
@@ -52,14 +141,35 @@ interface UiState {
   pendingActivityUntil: number;
   editingReportId: string | null;
   importingFast: boolean;
+  importingLatex: boolean;
+  llmProfiles: LlmProfilePublic[];
+  codeReviewerSynced: boolean;
+  codeReviewerConfigPath: string | null;
+  venues: string[];
+  reviewTemplates: ReviewTemplate[];
+  collapsedReviewIds: Set<string>;
+  reviewFilter: 'all' | 'pending' | 'weakness';
+  lintIssues: LintIssue[];
+  runningLint: boolean;
+  translatingExternal: boolean;
+  installedSkills: InstalledSkillInfo[];
 }
 
 const state: UiState = {
+  workspaceMode: 'read',
+  lastReadPaperId: null,
+  lastWritePaperId: null,
   tab: 'library',
+  settingsModalOpen: false,
+  settingsSection: 'api',
+  editingLlmProfileId: null,
+  llmProfilesLoaded: false,
+  skillsLoaded: false,
   viewMode: 'bilingual',
   fontSizePx: DEFAULT_SETTINGS.fontSizePx,
   tocOpen: true,
   drawerOpen: true,
+  drawerTab: 'notes',
   backgroundAsk: false,
   settings: { ...DEFAULT_SETTINGS },
   library: [],
@@ -67,8 +177,37 @@ const state: UiState = {
   paper: null,
   notes: [],
   reports: [],
+  proposals: [],
+  reviews: { runs: [], items: [], paperReviewJobs: [] },
   paperRev: 0,
   notesRev: 0,
+  proposalsRev: 0,
+  historyRev: 0,
+  reviewsRev: 0,
+  undoCount: 0,
+  redoCount: 0,
+  recentUndo: [],
+  versions: [],
+  isGitRepo: false,
+  baseRef: '',
+  targetRef: 'working',
+  historicalTargetDoc: null,
+  diffMode: 'off',
+  diffOnlyChanged: false,
+  diffPairs: [],
+  diffStats: null,
+  loadingDiff: false,
+  focusChapterFile: null,
+  editingTexBlockId: null,
+  editingTexOriginalRaw: '',
+  editingTexDraftRaw: '',
+  editingTexOriginalZh: '',
+  editingTexDraftZh: '',
+  savingTexBlock: false,
+  expandedProposalIds: new Set<string>(),
+  activeProposalCycleIdx: -1,
+  compileState: null,
+  compileMenuOpen: false,
   filterTag: 'all',
   filterStatus: 'all',
   appendTargetNoteId: null,
@@ -81,17 +220,62 @@ const state: UiState = {
   pendingActivityUntil: 0,
   editingReportId: null,
   importingFast: false,
+  importingLatex: false,
+  llmProfiles: [],
+  codeReviewerSynced: false,
+  codeReviewerConfigPath: null,
+  venues: [],
+  reviewTemplates: [],
+  collapsedReviewIds: new Set<string>(),
+  reviewFilter: 'all',
+  lintIssues: [],
+  runningLint: false,
+  translatingExternal: false,
+  installedSkills: [],
 };
 
 let pendingSelectionRange: Range | null = null;
+let activePaperSessionGen = 0;
 const saveTimers = new Map<string, number>();
+
+// Writing Skills Modal draft state (kept outside full render() so search input keeps focus)
+let skillModalSearch = '';
+let skillModalFilter: 'all' | 'checked' = 'all';
+let skillModalAgentKeys = new Set<string>();
+let skillModalExternalKeys = new Set<string>();
+let skillModalRefByKey = new Map<string, BoundSkillRef>();
+
+function normSkillPathKey(p: string): string {
+  return (p || '').trim().replace(/\\/g, '/').toLowerCase();
+}
+
+function clearTexEditorState(): void {
+  state.editingTexBlockId = null;
+  state.editingTexOriginalRaw = '';
+  state.editingTexDraftRaw = '';
+  state.editingTexOriginalZh = '';
+  state.editingTexDraftZh = '';
+}
+
+function isWritePaper(p: { sourceType?: string } | null | undefined): boolean {
+  return p?.sourceType === 'latex';
+}
+
+function getPapersForMode(mode: WorkspaceMode): PaperSummary[] {
+  return state.library.filter((p) => (mode === 'write' ? isWritePaper(p) : !isWritePaper(p)));
+}
 
 const appRoot = document.getElementById('app') as HTMLElement;
 const selToolbar = document.getElementById('selToolbar') as HTMLElement;
+const compileMenu = document.getElementById('compileMenu') as HTMLElement;
 const appendPicker = document.getElementById('appendPicker') as HTMLElement;
 const appendPickerList = document.getElementById('appendPickerList') as HTMLElement;
-const tagModal = document.getElementById('tagModal') as HTMLElement;
-const tagModalBody = document.getElementById('tagModalBody') as HTMLElement;
+const genericModal = document.getElementById('genericModal') as HTMLElement;
+const genericModalCard = document.getElementById('genericModalCard') as HTMLElement;
+const genericModalTitle = document.getElementById('genericModalTitle') as HTMLElement;
+const genericModalBody = document.getElementById('genericModalBody') as HTMLElement;
+const settingsModal = document.getElementById('settingsModal') as HTMLElement;
+const settingsModalBody = document.getElementById('settingsModalBody') as HTMLElement;
 const synthModal = document.getElementById('synthModal') as HTMLElement;
 const synthModalBody = document.getElementById('synthModalBody') as HTMLElement;
 const lightboxModal = document.getElementById('lightboxModal') as HTMLElement;
@@ -104,7 +288,56 @@ function showToast(msg: string): void {
   toastEl.textContent = msg;
   toastEl.classList.add('show');
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toastEl.classList.remove('show'), 2600);
+  toastTimer = window.setTimeout(() => toastEl.classList.remove('show'), 2900);
+}
+
+let modalScrollLocked = false;
+function syncModalScrollLock(): void {
+  const anyOpen =
+    settingsModal.classList.contains('open') ||
+    genericModal.classList.contains('open') ||
+    synthModal.classList.contains('open') ||
+    lightboxModal.classList.contains('open');
+  if (anyOpen === modalScrollLocked) return;
+  modalScrollLocked = anyOpen;
+  if (anyOpen) {
+    const scrollbarWidth = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+    document.documentElement.classList.add('modal-open');
+    document.body.classList.add('modal-open');
+    document.body.style.paddingRight = scrollbarWidth > 0 ? `${scrollbarWidth}px` : '';
+  } else {
+    document.documentElement.classList.remove('modal-open');
+    document.body.classList.remove('modal-open');
+    document.body.style.paddingRight = '';
+  }
+}
+
+function openGenericModal(title: string, bodyHtml: string, widthPx = 580): void {
+  genericModalTitle.textContent = title;
+  genericModalBody.innerHTML = bodyHtml;
+  genericModalCard.style.width = `min(${widthPx}px, 95vw)`;
+  genericModal.classList.add('open');
+  syncModalScrollLock();
+}
+
+function closeGenericModal(): void {
+  genericModal.classList.remove('open');
+  syncModalScrollLock();
+}
+
+function closeSynthModal(): void {
+  synthModal.classList.remove('open');
+  syncModalScrollLock();
+}
+
+function closeLightboxModal(): void {
+  lightboxModal.classList.remove('open');
+  syncModalScrollLock();
+}
+
+function closeCompileMenu(): void {
+  state.compileMenuOpen = false;
+  compileMenu.classList.remove('open');
 }
 
 function applyHostContext(ctx?: McpUiHostContext): void {
@@ -130,13 +363,125 @@ function getTagDef(tagId: string): TagDef {
   );
 }
 
+function countOpenProposalHunks(batches: ProposalBatch[]): number {
+  let count = 0;
+  for (const b of batches) {
+    if (b.status !== 'open') continue;
+    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
+    if (!v) continue;
+    for (const h of v.hunks) {
+      if (h.status === 'pending') count++;
+    }
+  }
+  return count;
+}
+
+function formatGlossaryPromptBlock(paper: PaperDocument): string {
+  const globalG = state.settings.globalGlossary;
+  const paperG = paper.glossary;
+  const allRules = [...(globalG?.rules || []), ...(paperG?.rules || [])];
+  const styleParts = [globalG?.styleNotes?.trim() || '', paperG?.styleNotes?.trim() || ''].filter(Boolean);
+  const lines: string[] = [];
+  if (allRules.length > 0) {
+    lines.push('【术语锁（全局 + 本篇，请严格遵守）】');
+    for (const r of allRules) {
+      lines.push(
+        `- ${r.term} -> 推荐：${r.preferred}${r.avoid ? `（禁用：${r.avoid}）` : ''}${r.note ? `；说明：${r.note}` : ''}`,
+      );
+    }
+  }
+  if (styleParts.length > 0) {
+    lines.push('【写作风格约束（全局 + 本篇）】');
+    lines.push(styleParts.join('\n'));
+  }
+  return lines.length > 0 ? '\n' + lines.join('\n') : '';
+}
+
+function mergeBoundSkillRefs(primary?: BoundSkillRef[], fallback?: BoundSkillRef[]): BoundSkillRef[] {
+  const out: BoundSkillRef[] = [];
+  const seen = new Set<string>();
+  for (const s of [...(primary || []), ...(fallback || [])]) {
+    if (!s?.name || !s?.skillMdPath) continue;
+    const key = normSkillPathKey(s.skillMdPath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  return out;
+}
+
+function getBoundAgentSkills(paper: PaperDocument | null | undefined): BoundSkillRef[] {
+  if (!paper || paper.sourceType !== 'latex') return [];
+  return mergeBoundSkillRefs(state.settings.skillBindings?.agentSkills, paper.skillBindings?.agentSkills);
+}
+
+function getBoundExternalSkills(paper: PaperDocument | null | undefined): BoundSkillRef[] {
+  if (!paper || paper.sourceType !== 'latex') return [];
+  return mergeBoundSkillRefs(state.settings.skillBindings?.externalSkills, paper.skillBindings?.externalSkills);
+}
+
+function getGlobalAgentSkills(): BoundSkillRef[] {
+  return mergeBoundSkillRefs(
+    state.settings.skillBindings?.agentSkills,
+    state.paper?.sourceType === 'latex' ? state.paper.skillBindings?.agentSkills : undefined,
+  );
+}
+
+function getGlobalExternalSkills(): BoundSkillRef[] {
+  return mergeBoundSkillRefs(
+    state.settings.skillBindings?.externalSkills,
+    state.paper?.sourceType === 'latex' ? state.paper.skillBindings?.externalSkills : undefined,
+  );
+}
+
+function getBoundAgentSkillTagAttr(paper: PaperDocument): string {
+  const skills = getBoundAgentSkills(paper);
+  if (skills.length === 0) return '';
+  return `required_skills=${skills.map((s) => s.name.trim().replace(/\s+/g, '_')).join(',')}`;
+}
+
+function formatBoundAgentSkillsPromptBlock(paper: PaperDocument): string {
+  const skills = getBoundAgentSkills(paper);
+  if (skills.length === 0) return '';
+  const lines = [
+    '',
+    '【必须先加载并严格遵守以下写作 Skills（Mandatory）】',
+    '在生成回答或提交修改提案之前，你必须先使用 read_file 依次读取下列每个 SKILL.md 文件（若本对话尚未读取过），并严格遵循其中的学术写作/润色/结构规范（仍须通过 propose_revisions 提交行内提案，绝不直接覆盖磁盘 .tex 文件）：',
+    ...skills.map((s) => `- ${s.name} (${s.skillMdPath})`),
+  ];
+  return lines.join('\n');
+}
+
+function renderBoundAgentSkillsHint(paper: PaperDocument | null | undefined): string {
+  const skills = getBoundAgentSkills(paper);
+  if (skills.length === 0) return '';
+  return `
+    <div class="notice-banner notice-row notice-info" style="margin-bottom:10px;padding:7px 10px;font-size:12px;">
+      <div style="min-width:0;flex:1;">
+        🧩 本次请求将强制要求主 Agent 先读取并遵守：${skills.map((s) => `<code>${escHtml(s.name)}</code>`).join('、')}
+      </div>
+      <button class="mini-btn" data-action="open-skills">调整 Skills</button>
+    </div>
+  `;
+}
+
 function applyBodyClasses(): void {
   document.documentElement.style.setProperty('--font-size', `${state.fontSizePx}px`);
-  document.body.classList.toggle('toc-hidden', !state.tocOpen || state.tab !== 'reader');
+  const showSubbar =
+    state.workspaceMode === 'write' &&
+    state.tab === 'reader' &&
+    Boolean(state.paper) &&
+    isWritePaper(state.paper);
+  const wideDiff = showSubbar && state.diffMode === 'side_by_side' && state.viewMode === 'bilingual';
+  document.body.classList.toggle('has-subbar', showSubbar);
+  document.body.classList.toggle('wide-diff', wideDiff);
+  document.body.classList.toggle('toc-hidden', !state.tocOpen || state.tab !== 'reader' || !state.paper);
   document.body.classList.toggle('drawer-open', state.drawerOpen && Boolean(state.paper));
   document.body.classList.remove('mode-zh', 'mode-en');
-  if (state.viewMode === 'zh') document.body.classList.add('mode-zh');
-  if (state.viewMode === 'en') document.body.classList.add('mode-en');
+  if (state.diffMode === 'off') {
+    if (state.viewMode === 'zh') document.body.classList.add('mode-zh');
+    if (state.viewMode === 'en') document.body.classList.add('mode-en');
+  }
 }
 
 async function loadBootstrap(): Promise<void> {
@@ -150,7 +495,9 @@ async function loadBootstrap(): Promise<void> {
       state.fontSizePx = res.settings.fontSizePx || 15;
     }
     if (!state.activePaperId && state.library.length > 0) {
-      await openPaper(state.library[0].paperId, false);
+      const modeMatches = getPapersForMode(state.workspaceMode);
+      const initial = modeMatches[0] || state.library[0];
+      await openPaper(initial.paperId, false);
     } else if (state.activePaperId) {
       await openPaper(state.activePaperId, false);
     }
@@ -160,30 +507,196 @@ async function loadBootstrap(): Promise<void> {
   render();
 }
 
+async function loadVersionsForActivePaper(): Promise<void> {
+  if (!state.activePaperId) return;
+  const reqPaperId = state.activePaperId;
+  const reqGen = activePaperSessionGen;
+  try {
+    const res = await callTool<{ versions: VersionRef[]; isGitRepo: boolean }>('app_list_versions', {
+      paper_id: reqPaperId,
+    });
+    if (state.activePaperId !== reqPaperId || activePaperSessionGen !== reqGen) return;
+    state.versions = res.versions || [];
+    state.isGitRepo = Boolean(res.isGitRepo);
+    if (!state.baseRef || !state.versions.some((v) => v.id === state.baseRef)) {
+      const firstHist = state.versions.find((v) => v.id !== 'working');
+      state.baseRef = firstHist?.id || '';
+    }
+    if (!state.versions.some((v) => v.id === state.targetRef)) {
+      state.targetRef = 'working';
+      state.historicalTargetDoc = null;
+    }
+    render();
+  } catch {
+    // ignore
+  }
+}
+
+async function refreshDiffOrHistoricalView(): Promise<void> {
+  if (!state.paper) return;
+  const paperId = state.paper.paperId;
+  const reqGen = activePaperSessionGen;
+
+  if (state.diffMode !== 'off') {
+    if (!state.baseRef) {
+      const firstHist = state.versions.find((v) => v.id !== 'working');
+      if (!firstHist) {
+        state.diffMode = 'off';
+        state.diffPairs = [];
+        state.diffStats = null;
+        showToast('请先点击「🏷 存版号」创建至少一个版本基线后再开启版本对比');
+        render();
+        return;
+      }
+      state.baseRef = firstHist.id;
+    }
+    state.loadingDiff = true;
+    render();
+    try {
+      const res = await callTool<{
+        pairs: DiffBlockPair[];
+        stats: { modified: number; added: number; removed: number; unchanged: number };
+      }>('app_compare_versions', {
+        paper_id: paperId,
+        base_ref: state.baseRef,
+        target_ref: state.targetRef || 'working',
+      });
+      if (state.activePaperId !== paperId || activePaperSessionGen !== reqGen) return;
+      state.diffPairs = res.pairs || [];
+      state.diffStats = res.stats || null;
+      state.historicalTargetDoc = null;
+    } catch (err) {
+      if (state.activePaperId !== paperId || activePaperSessionGen !== reqGen) return;
+      showToast('版本对比失败: ' + (err instanceof Error ? err.message : String(err)));
+      state.diffMode = 'off';
+      state.diffPairs = [];
+      state.diffStats = null;
+    } finally {
+      if (state.activePaperId === paperId && activePaperSessionGen === reqGen) {
+        state.loadingDiff = false;
+        render();
+      }
+    }
+    return;
+  }
+
+  // diffMode === 'off'
+  state.diffPairs = [];
+  state.diffStats = null;
+  if (state.targetRef && state.targetRef !== 'working') {
+    state.loadingDiff = true;
+    render();
+    try {
+      const res = await callTool<{ paper: PaperDocument }>('app_get_version_doc', {
+        paper_id: paperId,
+        ref_id: state.targetRef,
+      });
+      if (state.activePaperId !== paperId || activePaperSessionGen !== reqGen) return;
+      state.historicalTargetDoc = res.paper || null;
+    } catch (err) {
+      if (state.activePaperId !== paperId || activePaperSessionGen !== reqGen) return;
+      showToast('读取历史版本失败: ' + (err instanceof Error ? err.message : String(err)));
+      state.targetRef = 'working';
+      state.historicalTargetDoc = null;
+    } finally {
+      if (state.activePaperId === paperId && activePaperSessionGen === reqGen) {
+        state.loadingDiff = false;
+        render();
+      }
+    }
+  } else {
+    state.historicalTargetDoc = null;
+    render();
+  }
+}
+
 async function openPaper(paperId: string, switchToReader = true): Promise<void> {
+  closeCompileMenu();
+  const reqGen = ++activePaperSessionGen;
+  clearTexEditorState();
   const res = await callTool<{
     paper: PaperDocument;
     notes: NoteRecord[];
     reports: ReportRecord[];
+    proposals?: ProposalBatch[];
+    editHistory?: { undoCount: number; redoCount: number; recentUndo: UndoSummaryItem[] };
+    reviews?: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+    compileState?: CompileJobState | null;
     paperRev: number;
     notesRev: number;
+    proposalsRev?: number;
+    historyRev?: number;
+    reviewsRev?: number;
   }>('app_get_paper', { paper_id: paperId });
+  if (reqGen !== activePaperSessionGen) return;
+
+  const mode: WorkspaceMode = res.paper.sourceType === 'latex' ? 'write' : 'read';
+  state.workspaceMode = mode;
+  if (mode === 'write') state.lastWritePaperId = paperId;
+  else state.lastReadPaperId = paperId;
+  if (mode === 'read') state.drawerTab = 'notes';
+
   state.activePaperId = paperId;
   state.paper = res.paper;
   state.notes = res.notes || [];
   state.reports = res.reports || [];
+  state.proposals = res.proposals || [];
+  state.reviews = res.reviews || { runs: [], items: [], paperReviewJobs: [] };
+  state.undoCount = res.editHistory?.undoCount || 0;
+  state.redoCount = res.editHistory?.redoCount || 0;
+  state.recentUndo = res.editHistory?.recentUndo || [];
+  state.compileState = res.compileState || null;
   state.paperRev = res.paperRev || 1;
   state.notesRev = res.notesRev || 1;
+  state.proposalsRev = res.proposalsRev || 0;
+  state.historyRev = res.historyRev || 0;
+  state.reviewsRev = res.reviewsRev || 0;
   state.appendTargetNoteId = null;
+  state.diffMode = 'off';
+  state.targetRef = 'working';
+  state.baseRef = '';
+  state.historicalTargetDoc = null;
+  state.diffPairs = [];
+  state.diffStats = null;
+  state.focusChapterFile = null;
+  clearTexEditorState();
+  state.activeProposalCycleIdx = -1;
+  state.lintIssues = [];
+  state.collapsedReviewIds.clear();
   if (switchToReader) state.tab = 'reader';
   render();
   void preloadVisibleFigures();
+  if (mode === 'write') {
+    void loadVersionsForActivePaper();
+  } else {
+    state.versions = [];
+    state.isGitRepo = false;
+  }
+}
+
+async function loadLlmProfilesAndTemplates(): Promise<void> {
+  const res = await callTool<{
+    profiles: LlmProfilePublic[];
+    codeReviewerSynced: boolean;
+    codeReviewerConfigPath: string | null;
+    venues: string[];
+    templates: ReviewTemplate[];
+    settings?: ReaderSettings;
+  }>('app_list_llm_profiles');
+  state.llmProfiles = res.profiles || [];
+  state.codeReviewerSynced = Boolean(res.codeReviewerSynced);
+  state.codeReviewerConfigPath = res.codeReviewerConfigPath || null;
+  state.venues = res.venues || [];
+  state.reviewTemplates = res.templates || [];
+  if (res.settings) state.settings = res.settings;
+  state.llmProfilesLoaded = true;
 }
 
 async function preloadVisibleFigures(): Promise<void> {
-  if (!state.paper) return;
-  const paperId = state.paper.paperId;
-  for (const sec of state.paper.sections) {
+  const doc = state.historicalTargetDoc || state.paper;
+  if (!doc) return;
+  const paperId = doc.paperId;
+  for (const sec of doc.sections) {
     for (const blk of sec.blocks) {
       if (blk.type === 'figure' && blk.figureFile) {
         const key = `${paperId}:${blk.figureFile}`;
@@ -210,7 +723,7 @@ async function preloadVisibleFigures(): Promise<void> {
 
 async function sendToAgent(text: string): Promise<boolean> {
   if (!state.canSendMessage) {
-    showToast('当前全屏视图不支持直接发消息，请从侧边栏「+」打开 Paper Reader 使用直连问答');
+    showToast('当前是从左侧全局栏打开（未绑定对话）；如需直连 Agent 对话，请从聊天窗口侧边栏「+」打开 Paper Reader，或在「⚙ API」使用外部 API');
     return false;
   }
   const params: Record<string, unknown> = {
@@ -229,11 +742,14 @@ async function sendToAgent(text: string): Promise<boolean> {
 
 function buildSingleNotePrompt(paper: PaperDocument, note: NoteRecord, followUpText?: string): string {
   const tag = getTagDef(note.tagId);
+  const reqSkillsAttr = getBoundAgentSkillTagAttr(paper);
   const lines: string[] = [
-    `[paper-reader-ask: paper_id=${paper.paperId} note_id=${note.id}]`,
+    `[paper-reader-ask: paper_id=${paper.paperId} note_id=${note.id}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''}]`,
     `论文：${paper.titleEn}${paper.titleZh ? ` (${paper.titleZh})` : ''}`,
     `位置：${note.sectionLabel || '正文'} | 标签：${tag.label}`,
   ];
+  const skillsBlock = formatBoundAgentSkillsPromptBlock(paper);
+  if (skillsBlock) lines.push(skillsBlock);
   if (note.highlights.length > 0) {
     lines.push('关联原文：');
     note.highlights.forEach((h, i) => {
@@ -248,9 +764,60 @@ function buildSingleNotePrompt(paper: PaperDocument, note: NoteRecord, followUpT
   } else if (!note.comment.trim()) {
     lines.push('请结合上下文帮我解释这段内容的核心含义与潜在疑问。');
   }
+  const glossaryBlock = formatGlossaryPromptBlock(paper);
+  if (glossaryBlock) lines.push(glossaryBlock);
   lines.push(
     '',
     `请在回复我之后，立即调用 reply_to_note(paper_id="${paper.paperId}", note_id="${note.id}", reply_markdown=...) 将你的回答同步回填到页面对应笔记下方。`,
+  );
+  return lines.join('\n');
+}
+
+function buildRevisionProposalPrompt(params: {
+  paper: PaperDocument;
+  note?: NoteRecord;
+  blockId?: string;
+  sectionId?: string;
+  chapterFile?: string;
+  instruction: string;
+  variants?: number;
+  existingBatchId?: string;
+  existingHunkId?: string;
+}): string {
+  const { paper, note, blockId, sectionId, chapterFile, instruction, variants = 1, existingBatchId, existingHunkId } = params;
+  const reqSkillsAttr = getBoundAgentSkillTagAttr(paper);
+  const tagParts = [`[paper-reader-revise: paper_id=${paper.paperId}`];
+  if (note) tagParts.push(`note_id=${note.id}`);
+  if (blockId) tagParts.push(`block_id=${blockId}`);
+  if (sectionId) tagParts.push(`section_id=${sectionId}`);
+  if (chapterFile) tagParts.push(`chapter_file=${chapterFile}`);
+  if (existingBatchId) tagParts.push(`batch_id=${existingBatchId}`);
+  if (existingHunkId) tagParts.push(`hunk_id=${existingHunkId}`);
+  if (reqSkillsAttr) tagParts.push(reqSkillsAttr);
+  tagParts.push(`variants=${variants}]`);
+
+  const lines: string[] = [
+    tagParts.join(' '),
+    `论文：${paper.titleEn}${paper.sourceType === 'latex' ? ' (LaTeX 工程)' : ''}`,
+  ];
+  const skillsBlock = formatBoundAgentSkillsPromptBlock(paper);
+  if (skillsBlock) lines.push(skillsBlock);
+  if (chapterFile) lines.push(`目标章节文件：${chapterFile}`);
+  if (blockId) lines.push(`目标段落 block_id：${blockId}`);
+  if (note?.highlights?.length) {
+    lines.push('关联高亮原文：');
+    note.highlights.forEach((h, i) => lines.push(`${i + 1}. [block=${h.blockId}] "${h.quote}"`));
+  }
+  lines.push(`修改要求：${instruction.trim() || '请润色并提升学术表达严谨度'}`);
+  if (variants > 1) {
+    lines.push(`请生成 ${variants} 份不同风格/取向的候选修改方案（variants 数组包含 ${variants} 个选项）。`);
+  }
+  const glossaryBlock = formatGlossaryPromptBlock(paper);
+  if (glossaryBlock) lines.push(glossaryBlock);
+  lines.push(
+    '',
+    `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}", ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
+    `注意：每个 hunk 必须提供完整的 proposed_tex，并同步提供准确自然的中文译文 proposed_zh；如修改涉及跨段/跨章术语或表述一致性，请一并附带 role="ripple" 的关联 hunk。`,
   );
   return lines.join('\n');
 }
@@ -311,6 +878,25 @@ async function askAgentForNote(noteId: string, followUpText?: string): Promise<v
   }
 }
 
+async function askAgentReviseFromNote(noteId: string, variants = 1): Promise<void> {
+  if (!state.paper) return;
+  const note = state.notes.find((n) => n.id === noteId);
+  if (!note) return;
+  const blockId = note.highlights[0]?.blockId || (note.targetKind === 'block' || note.targetKind === 'figure' ? note.targetId : undefined);
+  const prompt = buildRevisionProposalPrompt({
+    paper: state.paper,
+    note,
+    blockId,
+    sectionId: note.sectionId || undefined,
+    instruction: note.comment.trim() || '请针对标注位置提出学术改写修改提案',
+    variants,
+  });
+  const ok = await sendToAgent(prompt);
+  if (ok) {
+    showToast(`已请求 Agent 生成 ${variants} 份修改提案，完成后将在对应段落内联显示`);
+  }
+}
+
 async function askAgentBatchUnanswered(): Promise<void> {
   if (!state.paper) return;
   const targets = state.notes.filter(
@@ -322,9 +908,12 @@ async function askAgentBatchUnanswered(): Promise<void> {
   }
 
   const now = new Date().toISOString();
+  const reqSkillsAttr = getBoundAgentSkillTagAttr(state.paper);
+  const skillsBlock = formatBoundAgentSkillsPromptBlock(state.paper);
   const lines = [
-    `[paper-reader-ask-batch: paper_id=${state.paper.paperId} count=${targets.length}]`,
+    `[paper-reader-ask-batch: paper_id=${state.paper.paperId} count=${targets.length}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''}]`,
     `论文：${state.paper.titleEn}`,
+    ...(skillsBlock ? [skillsBlock] : []),
     `以下共有 ${targets.length} 条未回答笔记/疑问，请逐条解答，并调用 reply_to_notes_batch(paper_id="${state.paper.paperId}", replies=[...]) 将每条回答写回对应卡片：`,
     '',
   ];
@@ -364,26 +953,72 @@ async function askAgentBatchUnanswered(): Promise<void> {
 
 async function requestTranslation(scope: { sectionId?: string; blockIds?: string[]; label: string }): Promise<void> {
   if (!state.paper) return;
-  const parts = [`[paper-reader-translate: paper_id=${state.paper.paperId}`];
+  const engine = state.settings.translationEngine || 'agent_flash';
+
+  if (engine === 'external_api') {
+    if (state.translatingExternal) {
+      showToast('正在执行外部轻量 API 翻译，请稍候...');
+      return;
+    }
+    const reqPaperId = state.paper.paperId;
+    const reqGen = activePaperSessionGen;
+    state.translatingExternal = true;
+    state.pendingActivityUntil = Date.now() + 90_000;
+    showToast(`⚡ 正在通过外部轻量 API 翻译「${scope.label}」...`);
+    try {
+      const res = await callTool<{
+        translatedCount: number;
+        failedChunks: number;
+        model: string;
+        paper?: PaperDocument;
+        paperRev?: number;
+      }>('app_run_external_translate', {
+        paper_id: reqPaperId,
+        section_id: scope.sectionId || undefined,
+        block_ids: scope.blockIds?.length ? scope.blockIds : undefined,
+        only_untranslated_or_stale: !(scope.blockIds && scope.blockIds.length > 0),
+      });
+      if (state.activePaperId === reqPaperId && activePaperSessionGen === reqGen) {
+        if (res.paper) state.paper = res.paper;
+        if (typeof res.paperRev === 'number') state.paperRev = res.paperRev;
+        render();
+      }
+      showToast(
+        `✅ 外部翻译完成（更新 ${res.translatedCount} 处 · ${res.model}）${res.failedChunks ? `，${res.failedChunks} 块失败` : ''}`,
+      );
+    } catch (err) {
+      showToast('外部翻译失败: ' + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      state.translatingExternal = false;
+    }
+    return;
+  }
+
+  const parts = [`[paper-reader-translate: paper_id=${state.paper.paperId} engine=${engine}`];
   if (scope.sectionId) parts.push(`section_id=${scope.sectionId}`);
   if (scope.blockIds && scope.blockIds.length) parts.push(`block_ids=${scope.blockIds.join(',')}`);
   parts.push(']');
 
   const msg = [
     parts.join(' '),
-    `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」，并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
+    engine === 'agent_flash'
+      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」，并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
+      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」，并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
   ].join('\n');
 
   const ok = await sendToAgent(msg);
-  if (ok) showToast(`已请求翻译「${scope.label}」，完成后将自动显示中文`);
+  if (ok) showToast(`已请求翻译「${scope.label}」（${engine === 'agent_flash' ? 'Flash 轻量通道' : '主对话通道'}），完成后自动显示中文`);
 }
 
 async function requestSynthesisReport(kind: 'review' | 'reading_notes'): Promise<void> {
   if (!state.paper) return;
-  synthModal.classList.remove('open');
+  closeSynthModal();
   const label = kind === 'review' ? '完整同行审稿意见（Peer Review）' : '结构化精读笔记总结';
+  const reqSkillsAttr = getBoundAgentSkillTagAttr(state.paper);
+  const skillsBlock = formatBoundAgentSkillsPromptBlock(state.paper);
   const msg = [
-    `[paper-reader-report: paper_id=${state.paper.paperId} kind=${kind}]`,
+    `[paper-reader-report: paper_id=${state.paper.paperId} kind=${kind}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''}]`,
+    ...(skillsBlock ? [skillsBlock] : []),
     `请调用 list_paper_notes(paper_id="${state.paper.paperId}") 和 get_paper_context(paper_id="${state.paper.paperId}") 读取我的全部高亮、笔记和已有问答记录，为《${state.paper.titleEn}》生成一份「${label}」。`,
     `生成后请立即调用 save_paper_report(paper_id="${state.paper.paperId}", kind="${kind}", title=..., content_markdown=...) 将报告持久化保存到「总结与审稿意见」标签页。`,
   ].join('\n');
@@ -458,6 +1093,7 @@ async function createDirectNote(
   };
   state.notes.unshift(note);
   state.drawerOpen = true;
+  state.drawerTab = 'notes';
   state.activeNoteId = note.id;
   state.expandedInlineIds.add(note.id);
   state.filterTag = 'all';
@@ -581,7 +1217,7 @@ function wrapScopeOffsets(
 }
 
 function applyHighlightsToDom(): void {
-  if (state.tab !== 'reader' || !state.paper) return;
+  if (state.tab !== 'reader' || !state.paper || state.diffMode !== 'off' || state.historicalTargetDoc) return;
   for (const note of state.notes) {
     const tag = getTagDef(note.tagId);
     for (const h of note.highlights || []) {
@@ -634,6 +1270,7 @@ async function createNoteFromSelection(tagId: string): Promise<void> {
   };
   state.notes.unshift(note);
   state.drawerOpen = true;
+  state.drawerTab = 'notes';
   state.activeNoteId = note.id;
   state.expandedInlineIds.add(note.id);
   state.filterTag = 'all';
@@ -658,6 +1295,7 @@ async function appendSelectionToNote(noteId: string, range: Range): Promise<void
   note.highlights.push(anchor);
   note.updatedAt = new Date().toISOString();
   state.drawerOpen = true;
+  state.drawerTab = 'notes';
   state.activeNoteId = note.id;
   render();
   await saveNoteImmediate(note);
@@ -665,8 +1303,11 @@ async function appendSelectionToNote(noteId: string, range: Range): Promise<void
 }
 
 function jumpToHighlight(hlId?: string, fallbackElementId?: string): void {
-  if (state.tab !== 'reader') {
+  if (state.tab !== 'reader' || state.diffMode !== 'off') {
     state.tab = 'reader';
+    state.diffMode = 'off';
+    state.historicalTargetDoc = null;
+    state.targetRef = 'working';
     render();
   }
   if (hlId) {
@@ -688,7 +1329,588 @@ function jumpToHighlight(hlId?: string, fallbackElementId?: string): void {
 }
 
 // =========================================================================
-// Rendering
+// Modals (Create Version, Deadlines, Glossary, Custom Compile, Compile Log)
+// =========================================================================
+
+function openCreateVersionModal(): void {
+  if (!state.paper) return;
+  const isLatex = state.paper.sourceType === 'latex';
+  const defaultTag = `v${new Date().toISOString().slice(5, 10).replace('-', '')}-${String(state.versions.length).padStart(2, '0')}`;
+  const modeNote =
+    isLatex && state.isGitRepo
+      ? 'Git 优先模式：仅暂存并提交本论文的 .tex / .bib 文件（无改动则跳过 commit），打上 Git Tag，并静默保存中文译文缓存到插件目录（绝不污染你的 Git 仓库）。'
+      : '本地快照模式：保存当前完整文档与中文译文快照到插件数据目录。';
+
+  openGenericModal(
+    '🏷 存版号 / 创建版本存档',
+    `
+      <div class="notice-banner notice-info" style="margin-bottom:12px;">${escHtml(modeNote)}</div>
+      <div class="form-row">
+        <label>版本号 / 标签名（如 v1.0-pre-submit、camera-ready-r1）</label>
+        <input id="verTagInput" class="followup-input" type="text" value="${escHtml(defaultTag)}" placeholder="输入版本号..." />
+      </div>
+      <div class="form-row">
+        <label>版本备注（可选）</label>
+        <input id="verMsgInput" class="followup-input" type="text" placeholder="例如：重写了 Method 第 3.2 节与实验分析" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button class="icon-btn" data-action="close-generic-modal">取消</button>
+        <button class="icon-btn primary" data-action="submit-create-version">保存此版号</button>
+      </div>
+    `,
+    480,
+  );
+}
+
+function openDeadlinesModal(): void {
+  if (!state.paper) return;
+  const dl = state.paper.deadlines || {};
+  const abs = dl.abstractDeadline;
+  const full = dl.fullPaperDeadline;
+
+  openGenericModal(
+    '⏱ 投稿截止时间倒计时（支持 AoE / 北京时间）',
+    `
+      <div style="font-size:12px;color:var(--text-soft);margin-bottom:10px;">
+        支持输入 <code>YYYY-MM-DD</code> 或 <code>YYYY-MM-DD HH:mm</code>；若选 AoE (UTC-12)，系统将自动换算为北京时间（UTC+8）并在顶部实时倒计时。
+      </div>
+      <div class="form-row">
+        <label>会议 / 期刊简称（可选，如 WWW 2026、NeurIPS 2026）</label>
+        <input id="dlVenueInput" class="followup-input" type="text" value="${escHtml(dl.venueName || '')}" placeholder="例如：WWW 2026" />
+      </div>
+      <div class="form-row">
+        <label>摘要截止时间（Abstract Deadline，留空不显示）</label>
+        <div style="display:flex;gap:6px;">
+          <input id="dlAbsInput" class="followup-input" type="text" value="${escHtml(abs?.rawInput || '')}" placeholder="例如：2026-10-08 23:59" />
+          <select id="dlAbsMode" class="ver-select" style="max-width:130px;">
+            <option value="aoe" ${(abs?.inputMode || 'aoe') === 'aoe' ? 'selected' : ''}>AoE (UTC-12)</option>
+            <option value="beijing" ${abs?.inputMode === 'beijing' ? 'selected' : ''}>北京时间 (UTC+8)</option>
+          </select>
+        </div>
+        ${abs?.isoUtc ? `<div style="font-size:11.5px;color:var(--accent);">当前换算：${escHtml(formatBeijingTime(abs.isoUtc))}</div>` : ''}
+      </div>
+      <div class="form-row">
+        <label>全文截止时间（Full Paper Deadline，留空不显示）</label>
+        <div style="display:flex;gap:6px;">
+          <input id="dlFullInput" class="followup-input" type="text" value="${escHtml(full?.rawInput || '')}" placeholder="例如：2026-10-15 23:59" />
+          <select id="dlFullMode" class="ver-select" style="max-width:130px;">
+            <option value="aoe" ${(full?.inputMode || 'aoe') === 'aoe' ? 'selected' : ''}>AoE (UTC-12)</option>
+            <option value="beijing" ${full?.inputMode === 'beijing' ? 'selected' : ''}>北京时间 (UTC+8)</option>
+          </select>
+        </div>
+        ${full?.isoUtc ? `<div style="font-size:11.5px;color:var(--accent);">当前换算：${escHtml(formatBeijingTime(full.isoUtc))}</div>` : ''}
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button class="icon-btn" data-action="close-generic-modal">取消</button>
+        <button class="icon-btn primary" data-action="submit-deadlines">保存倒计时</button>
+      </div>
+    `,
+    520,
+  );
+}
+
+function parseGlossaryTextInput(termsRaw: string, rulesRaw: string): ProjectGlossary {
+  const rules = termsRaw
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line, idx) => {
+      const parts = line.split('|').map((s) => s.trim());
+      return {
+        id: `gl_${idx + 1}_${Date.now().toString(36)}`,
+        term: parts[0] || '',
+        preferred: parts[1] || parts[0] || '',
+        avoid: parts[2] || undefined,
+        note: parts[3] || undefined,
+      };
+    })
+    .filter((x) => x.term.length > 0);
+  return { rules, styleNotes: rulesRaw.trim() };
+}
+
+function formatGlossaryRulesText(g?: ProjectGlossary): string {
+  return (g?.rules || [])
+    .map((r) => [r.term, r.preferred, r.avoid || '', r.note || ''].filter((x, i) => i < 2 || Boolean(x)).join(' | '))
+    .join('\n');
+}
+
+interface SkillPickerRowItem {
+  key: string;
+  name: string;
+  description: string;
+  skillMdPath: string;
+  scope: 'workspace' | 'global' | 'plugin' | 'missing';
+  sourceLabel: string;
+}
+
+function collectMergedModalSkills(): SkillPickerRowItem[] {
+  const items: SkillPickerRowItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const s of state.installedSkills) {
+    const key = normSkillPathKey(s.skillMdPath);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    skillModalRefByKey.set(key, { name: s.name, skillMdPath: s.skillMdPath });
+    items.push({
+      key,
+      name: s.name,
+      description: s.description,
+      skillMdPath: s.skillMdPath,
+      scope: s.scope,
+      sourceLabel: s.sourceLabel,
+    });
+  }
+
+  // Keep any previously bound skills whose files were moved/removed so user can inspect or uncheck them
+  const extraCheckedKeys = new Set<string>([...skillModalAgentKeys, ...skillModalExternalKeys]);
+  for (const key of extraCheckedKeys) {
+    if (seenKeys.has(key)) continue;
+    const ref = skillModalRefByKey.get(key);
+    if (!ref) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      name: ref.name,
+      description: '未在当前扫描路径中检测到该 SKILL.md（可能已移动或卸载），可直接取消勾选清除。',
+      skillMdPath: ref.skillMdPath,
+      scope: 'missing',
+      sourceLabel: '已失效路径',
+    });
+  }
+  return items;
+}
+
+function renderSkillPickerRowsHtml(): { html: string; total: number; checkedTotal: number } {
+  const allItems = collectMergedModalSkills();
+  const checkedTotal = allItems.filter(
+    (it) => skillModalAgentKeys.has(it.key) || skillModalExternalKeys.has(it.key),
+  ).length;
+  const q = skillModalSearch.trim().toLowerCase();
+
+  const filtered = allItems.filter((it) => {
+    const isBound = skillModalAgentKeys.has(it.key) || skillModalExternalKeys.has(it.key);
+    if (skillModalFilter === 'checked' && !isBound) return false;
+    if (!q) return true;
+    const hay = `${it.name} ${it.description} ${it.sourceLabel} ${it.skillMdPath}`.toLowerCase();
+    return q.split(/\s+/).every((tok) => hay.includes(tok));
+  });
+
+  if (allItems.length === 0) {
+    return {
+      total: 0,
+      checkedTotal: 0,
+      html: `
+        <div style="text-align:center;color:var(--text-soft);font-size:12.5px;padding:28px 14px;line-height:1.7;">
+          暂未扫描到本地安装的 Antigravity Skills。<br/>
+          已自动扫描：项目 <code>.agents/skills/*/SKILL.md</code>、全局 <code>~/.gemini/config/skills/*/SKILL.md</code> 与已安装插件 <code>skills/</code> 目录。<br/>
+          安装写作相关 Skill 后，点击上方「🔄 重新扫描」即可勾选绑定。
+        </div>
+      `,
+    };
+  }
+
+  if (filtered.length === 0) {
+    return {
+      total: allItems.length,
+      checkedTotal,
+      html: `
+        <div style="text-align:center;color:var(--text-soft);font-size:12.5px;padding:26px 14px;">
+          ${
+            q
+              ? `没有匹配「<strong>${escHtml(skillModalSearch)}</strong>」的 Skill。`
+              : '当前没有已勾选的 Skill。'
+          }
+          <div style="margin-top:8px;">
+            <button class="mini-btn" data-action="clear-skill-search">显示全部 Skill</button>
+          </div>
+        </div>
+      `,
+    };
+  }
+
+  const scopeBadgeCls: Record<SkillPickerRowItem['scope'], string> = {
+    workspace: 'st-answered',
+    global: 'st-pending',
+    plugin: 'st-ripple',
+    missing: 'st-err',
+  };
+
+  const rows = filtered
+    .map((it) => {
+      const agentChecked = skillModalAgentKeys.has(it.key);
+      const extChecked = skillModalExternalKeys.has(it.key);
+      const isBound = agentChecked || extChecked;
+      return `
+        <div class="skill-picker-row ${isBound ? 'is-bound' : ''}" data-skill-row="${escHtml(it.key)}">
+          <div class="skill-meta">
+            <div class="skill-title-line">
+              <strong style="font-size:13px;">${escHtml(it.name)}</strong>
+              <span class="status-pill ${scopeBadgeCls[it.scope]}">${escHtml(it.sourceLabel)}</span>
+            </div>
+            <div class="skill-desc">${escHtml(it.description || '（SKILL.md 未填写 description）')}</div>
+            <div class="skill-path-hint" title="${escHtml(it.skillMdPath)}">${escHtml(it.skillMdPath)}</div>
+          </div>
+          <label class="skill-chk-cell" title="勾选后：发给主对话 Agent 的改写/批注/转交指令都会强制要求先读取并遵守该 SKILL.md">
+            <input type="checkbox" data-skill-chk="agent" data-skill-key="${escHtml(it.key)}" ${agentChecked ? 'checked' : ''} />
+            <span>主 Agent</span>
+          </label>
+          <label class="skill-chk-cell" title="勾选后：调用外部模型审稿 API 时会把该 SKILL.md 正文附加为评审规范">
+            <input type="checkbox" data-skill-chk="external" data-skill-key="${escHtml(it.key)}" ${extChecked ? 'checked' : ''} />
+            <span>外部模型</span>
+          </label>
+        </div>
+      `;
+    })
+    .join('');
+
+  return { total: allItems.length, checkedTotal, html: rows };
+}
+
+function refreshSkillPickerListDom(): void {
+  const listEl = document.getElementById('skillPickerList');
+  if (!listEl) return;
+  const { html, total, checkedTotal } = renderSkillPickerRowsHtml();
+  listEl.innerHTML = html;
+
+  const summaryEl = document.getElementById('skillModalSummary');
+  if (summaryEl) {
+    summaryEl.innerHTML = `主 Agent 已选 <strong>${skillModalAgentKeys.size}</strong> · 外部模型已选 <strong>${skillModalExternalKeys.size}</strong>`;
+  }
+  const allBtn = document.getElementById('skillFilterAllBtn');
+  const chkBtn = document.getElementById('skillFilterCheckedBtn');
+  if (allBtn) {
+    allBtn.textContent = `全部 (${total})`;
+    allBtn.classList.toggle('active', skillModalFilter === 'all');
+  }
+  if (chkBtn) {
+    chkBtn.textContent = `仅看已选 (${checkedTotal})`;
+    chkBtn.classList.toggle('active', skillModalFilter === 'checked');
+  }
+}
+
+async function loadLocalSkillsForSettings(preserveDraft = false): Promise<void> {
+  const res = await callTool<{
+    skills: InstalledSkillInfo[];
+    bindings: SkillBindingsConfig;
+    settings?: ReaderSettings;
+  }>('app_list_local_skills', {
+    paper_id: state.paper?.paperId,
+  });
+  state.installedSkills = res.skills || [];
+  if (res.settings) state.settings = res.settings;
+  state.skillsLoaded = true;
+
+  if (!preserveDraft) {
+    skillModalSearch = '';
+    skillModalFilter = 'all';
+    skillModalAgentKeys = new Set<string>();
+    skillModalExternalKeys = new Set<string>();
+    skillModalRefByKey = new Map<string, BoundSkillRef>();
+
+    const bindings = res.bindings || state.settings.skillBindings || { agentSkills: [], externalSkills: [] };
+    for (const s of bindings.agentSkills || []) {
+      const k = normSkillPathKey(s.skillMdPath);
+      if (!k) continue;
+      skillModalAgentKeys.add(k);
+      skillModalRefByKey.set(k, { name: s.name, skillMdPath: s.skillMdPath });
+    }
+    for (const s of bindings.externalSkills || []) {
+      const k = normSkillPathKey(s.skillMdPath);
+      if (!k) continue;
+      skillModalExternalKeys.add(k);
+      skillModalRefByKey.set(k, { name: s.name, skillMdPath: s.skillMdPath });
+    }
+  }
+}
+
+function syncSettingsBtnActive(): void {
+  const btn = appRoot.querySelector<HTMLElement>('[data-action="open-settings"]');
+  if (btn) btn.classList.toggle('active', state.settingsModalOpen);
+}
+
+function closeSettingsModal(): void {
+  if (!state.settingsModalOpen) return;
+  state.settingsModalOpen = false;
+  settingsModal.classList.remove('open');
+  syncSettingsBtnActive();
+  syncModalScrollLock();
+}
+
+async function openSettingsModal(section?: SettingsSection): Promise<void> {
+  closeGenericModal();
+  closeCompileMenu();
+  closeSynthModal();
+  if (section) {
+    state.settingsSection = section;
+  }
+  state.settingsModalOpen = true;
+  state.editingLlmProfileId = null;
+  renderSettingsModal();
+  settingsModal.classList.add('open');
+  syncSettingsBtnActive();
+  syncModalScrollLock();
+  settingsModal.focus({ preventScroll: true });
+
+  const targetSec = state.settingsSection;
+  try {
+    if (targetSec === 'api') {
+      await loadLlmProfilesAndTemplates();
+      if (state.settingsModalOpen && state.settingsSection === 'api') {
+        renderSettingsModal();
+      }
+    } else if (targetSec === 'skills') {
+      await loadLocalSkillsForSettings(false);
+      if (state.settingsModalOpen && state.settingsSection === 'skills') {
+        renderSettingsModal();
+        window.setTimeout(() => {
+          (document.getElementById('skillSearchInput') as HTMLInputElement | null)?.focus();
+        }, 20);
+      }
+    }
+  } catch (err) {
+    showToast('加载设置数据失败: ' + (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+function renderSettingsModal(): void {
+  const sec = state.settingsSection;
+  const aCnt = getGlobalAgentSkills().length;
+  const eCnt = getGlobalExternalSkills().length;
+  const globalG = state.settings.globalGlossary || { rules: [], styleNotes: '' };
+  const globalRuleCnt = (globalG.rules?.length || 0) + (globalG.styleNotes?.trim() ? 1 : 0);
+  const colors: TagColor[] = ['red', 'green', 'amber', 'blue', 'purple', 'teal', 'pink', 'slate'];
+
+  let panelHtml = '';
+  if (sec === 'api') {
+    const editing = state.editingLlmProfileId
+      ? state.llmProfiles.find((p) => p.id === state.editingLlmProfileId) || null
+      : null;
+    panelHtml = `
+      <h2 class="settings-section-title">🔌 外部 API、Code Reviewer 同步与翻译通道</h2>
+      <div class="settings-section-sub">全局配置：所有读论文与写论文项目共用这些 API Profile 与翻译引擎分工。</div>
+      ${renderApiAndTranslationModalBody({
+        profiles: state.llmProfiles,
+        codeReviewerSynced: state.codeReviewerSynced,
+        codeReviewerConfigPath: state.codeReviewerConfigPath,
+        settings: state.settings,
+        editingProfile: editing,
+      })}
+    `;
+  } else if (sec === 'skills') {
+    const { html, total, checkedTotal } = renderSkillPickerRowsHtml();
+    panelHtml = `
+      <h2 class="settings-section-title">🧩 写作 Skills 绑定（全局生效 · 主 Agent / 外部模型分开勾选）</h2>
+      <div class="settings-section-sub">全局一次勾选，跨所有 LaTeX 写论文项目自动生效（也会同时扫描当前已打开项目的 <code>.agents/skills</code> 目录）。</div>
+      <div class="notice-banner notice-info" style="margin-bottom:10px;font-size:12px;">
+        <div><strong>🤖 主 Agent（必注入）</strong>：勾选后，写论文模式下所有改写、批注与审稿转交消息都会在顶部强制附带 <code>SKILL.md</code> 路径并触发全局必读规则，确保主 Agent 先读取再动笔。</div>
+        <div style="margin-top:4px;"><strong>🌐 外部模型（按需注入）</strong>：勾选后，调用外部审稿 API 时会将该 <code>SKILL.md</code> 正文附加为评审标准（带长度上限保护，未勾选则不注入）。</div>
+      </div>
+      <div class="skill-picker-toolbar">
+        <input id="skillSearchInput" class="followup-input" type="search" value="${escHtml(skillModalSearch)}" placeholder="🔍 搜索 Skill 名称、描述、来源或路径..." autocomplete="off" />
+        <div class="seg">
+          <button id="skillFilterAllBtn" class="${skillModalFilter === 'all' ? 'active' : ''}" data-action="set-skill-filter" data-filter="all">全部 (${total})</button>
+          <button id="skillFilterCheckedBtn" class="${skillModalFilter === 'checked' ? 'active' : ''}" data-action="set-skill-filter" data-filter="checked">仅看已选 (${checkedTotal})</button>
+        </div>
+        <button class="icon-btn" data-action="rescan-skills" title="重新扫描本地项目、全局与插件 Skills">🔄 重新扫描</button>
+      </div>
+      <div class="skill-picker-head">
+        <span>本地已发现 Skills（按项目 → 全局 → 插件排序）</span>
+        <span class="skill-col-center">🤖 主 Agent</span>
+        <span class="skill-col-center">🌐 外部模型</span>
+      </div>
+      <div class="skill-picker-list" id="skillPickerList" style="max-height:min(340px, 40vh);">${html}</div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;">
+        <span id="skillModalSummary" style="font-size:12px;color:var(--text-muted);">主 Agent 已选 <strong>${skillModalAgentKeys.size}</strong> · 外部模型已选 <strong>${skillModalExternalKeys.size}</strong></span>
+        <div style="display:flex;gap:8px;">
+          <button class="icon-btn" data-action="clear-skill-draft">清空勾选</button>
+          <button class="icon-btn primary" data-action="submit-skill-bindings">💾 保存全局 Skills 绑定</button>
+        </div>
+      </div>
+    `;
+  } else if (sec === 'glossary') {
+    const globalTermsText = formatGlossaryRulesText(globalG);
+    const globalStyleText = globalG.styleNotes || '';
+    const hasWritePaper = Boolean(state.paper && isWritePaper(state.paper));
+    const paperG: ProjectGlossary = state.paper?.glossary || { rules: [], styleNotes: '' };
+    const paperTermsText = formatGlossaryRulesText(paperG);
+    const paperStyleText = paperG.styleNotes || '';
+
+    panelHtml = `
+      <h2 class="settings-section-title">📖 术语锁与写作风格约束</h2>
+      <div class="settings-section-sub">通用写作规范（如美式英语、禁用 AI 套话、统一缩写）放在全局一次配好，所有论文自动继承；单篇论文独有的方法名或缩写可在下方按需补充。</div>
+
+      <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--surface-subtle);">
+        <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">🌐 全局通用术语与写作风格（所有论文自动生效）</div>
+        <div class="form-row">
+          <label>全局通用术语锁（每行一条：<code>术语 | 推荐写法 | 禁用写法(可选) | 说明(可选)</code>）</label>
+          <textarea id="globalGlossaryTermsTa" class="note-textarea" style="min-height:88px;" placeholder="例如：\n图引用 | Fig. | Figure | 全文统一缩写\n表引用 | Tab. | Table | 全文统一缩写">${escHtml(globalTermsText)}</textarea>
+        </div>
+        <div class="form-row">
+          <label>全局写作风格约束（多行规则，自动注入 Agent 改写与外部模型审稿）</label>
+          <textarea id="globalGlossaryRulesTa" class="note-textarea" style="min-height:92px;" placeholder="例如：\n全文使用美式英语（modeling, optimize）\n禁止使用 delve, tapestry, leverage, comprehensive 等空洞 AI 套话\n保持第一人称复数 we 叙述">${escHtml(globalStyleText)}</textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button class="icon-btn primary" data-action="submit-global-glossary">💾 保存全局术语与风格</button>
+        </div>
+      </div>
+
+      ${
+        hasWritePaper && state.paper
+          ? `
+        <hr class="settings-divider" />
+        <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
+          <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">📝 当前论文专属补充（仅对《${escHtml(state.paper.titleEn)}》生效，可选）</div>
+          <div style="font-size:12px;color:var(--text-soft);margin-bottom:10px;">用于锁定本篇论文特有的方法名、数据集简称或符号约定；执行改写与审稿时会自动与上方「全局规则」合并生效。</div>
+          <div class="form-row">
+            <label>本篇专属术语（每行一条：<code>术语 | 推荐写法 | 禁用写法(可选) | 说明(可选)</code>）</label>
+            <textarea id="glossaryTermsTa" class="note-textarea" style="min-height:78px;" placeholder="例如：\n方法名 | Speculative Decoding | draft decoding | 保持首字母大写">${escHtml(paperTermsText)}</textarea>
+          </div>
+          <div class="form-row">
+            <label>本篇额外风格说明（可选）</label>
+            <textarea id="glossaryRulesTa" class="note-textarea" style="min-height:66px;" placeholder="例如：目标投稿 WWW 2026，摘要控制在 200 词以内">${escHtml(paperStyleText)}</textarea>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="icon-btn primary" data-action="submit-glossary">💾 保存本篇专属术语</button>
+          </div>
+        </div>
+      `
+          : `
+        <div class="notice-banner notice-info" style="margin-top:12px;font-size:12px;">
+          提示：如需为某篇具体论文补充专属方法名或符号锁，在「✍ 写论文」模式打开该 LaTeX 项目后再打开设置弹窗即可看到「当前论文专属补充」区。
+        </div>
+      `
+      }
+    `;
+  } else {
+    panelHtml = `
+      <h2 class="settings-section-title">🏷 全局高亮标签管理</h2>
+      <div class="settings-section-sub">自定义划词高亮标签的名称与颜色（全局保存，同时适用于读论文批注与写论文修改标注）。</div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+        ${state.settings.tags
+          .map(
+            (t, idx) => `
+          <div style="display:flex;align-items:center;gap:8px;" data-tag-row="${idx}">
+            <span class="dot dot-${escHtml(t.color)}" style="flex-shrink:0;"></span>
+            <input class="followup-input" type="text" value="${escHtml(t.label)}" data-tag-edit-label="${idx}" />
+            <select class="mini-btn" data-tag-edit-color="${idx}">
+              ${colors.map((c) => `<option value="${c}" ${c === t.color ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+            <button class="mini-btn" data-tag-del="${idx}" ${state.settings.tags.length <= 1 ? 'disabled' : ''}>删除</button>
+          </div>
+        `,
+          )
+          .join('')}
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;gap:8px;align-items:center;">
+        <input id="newTagLabel" class="followup-input" type="text" placeholder="新增标签名（如：实验漏洞 / 润色重点）" />
+        <select id="newTagColor" class="mini-btn">
+          ${colors.map((c) => `<option value="${c}">${c}</option>`).join('')}
+        </select>
+        <button class="icon-btn primary" id="addTagSubmitBtn">+ 添加标签</button>
+      </div>
+    `;
+  }
+
+  settingsModalBody.innerHTML = `
+    <nav class="settings-modal-nav">
+      <button class="settings-nav-item ${sec === 'api' ? 'active' : ''}" data-action="set-settings-section" data-section="api">
+        <span>🔌 API 与翻译<span class="settings-nav-sub">外部审稿 / Code Reviewer</span></span>
+        ${state.llmProfilesLoaded ? `<span class="badge">${state.llmProfiles.length}</span>` : ''}
+      </button>
+      <button class="settings-nav-item ${sec === 'skills' ? 'active' : ''}" data-action="set-settings-section" data-section="skills">
+        <span>🧩 写作 Skills<span class="settings-nav-sub">主 Agent / 外部模型</span></span>
+        ${aCnt + eCnt > 0 ? `<span class="badge">${aCnt}/${eCnt}</span>` : ''}
+      </button>
+      <button class="settings-nav-item ${sec === 'glossary' ? 'active' : ''}" data-action="set-settings-section" data-section="glossary">
+        <span>📖 术语与风格<span class="settings-nav-sub">全局规范 + 单篇补充</span></span>
+        ${globalRuleCnt > 0 ? `<span class="badge">${globalRuleCnt}</span>` : ''}
+      </button>
+      <button class="settings-nav-item ${sec === 'tags' ? 'active' : ''}" data-action="set-settings-section" data-section="tags">
+        <span>🏷 高亮标签<span class="settings-nav-sub">划词颜色与分类</span></span>
+        <span class="badge">${state.settings.tags.length}</span>
+      </button>
+    </nav>
+    <section class="settings-modal-panel">
+      ${panelHtml}
+    </section>
+  `;
+}
+
+function openCustomCompileModal(): void {
+  if (!state.paper) return;
+  const cur = state.paper.latex?.compile?.customCommand || 'latexmk -pdf -interaction=nonstopmode {main}';
+  openGenericModal(
+    '⚙ 自定义 LaTeX 编译命令',
+    `
+      <div style="font-size:12px;color:var(--text-soft);margin-bottom:10px;">
+        在项目根目录执行。可用占位符：<code>{main}</code>（主文件名）、<code>{main_noext}</code>（无后缀名）、<code>{dir}</code>（项目路径）。
+      </div>
+      <div class="form-row">
+        <label>自定义编译命令</label>
+        <input id="customCompileCmd" class="followup-input" style="font-family:monospace;" type="text" value="${escHtml(cur)}" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button class="icon-btn" data-action="close-generic-modal">取消</button>
+        <button class="icon-btn primary" data-action="submit-custom-compile">保存并立即编译</button>
+      </div>
+    `,
+    540,
+  );
+}
+
+function openCompileLogModal(): void {
+  const cs = state.compileState;
+  if (!cs) {
+    showToast('尚未执行过编译');
+    return;
+  }
+  const errors = cs.issues.filter((i) => i.severity === 'error');
+  const warnings = cs.issues.filter((i) => i.severity === 'warning');
+  openGenericModal(
+    `🛠 LaTeX 编译日志 · ${COMPILE_RECIPE_LABELS[cs.recipe]}`,
+    `
+      <div class="notice-banner notice-row ${cs.ok ? 'notice-ok' : 'notice-err'}" style="margin-bottom:10px;">
+        <span>
+          ${cs.running ? '⏳ 正在编译...' : cs.ok ? '✅ 编译成功' : cs.currentStep.includes('终止') ? '⏹ 已手动终止' : '❌ 编译失败'}
+          ${cs.pageCount ? ` · 共 <strong>${cs.pageCount}</strong> 页` : ''}
+          · ${errors.length} 错误 / ${warnings.length} 警告
+        </span>
+        ${cs.pdfPath ? `<button class="mini-btn" data-action="open-compiled-pdf">📄 打开 PDF</button>` : ''}
+      </div>
+      ${
+        cs.issues.length > 0
+          ? `
+        <div style="margin-bottom:12px;">
+          <strong style="font-size:12.5px;">解析到的错误与警告 (${cs.issues.length})</strong>
+          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;max-height:210px;overflow-y:auto;">
+            ${cs.issues
+              .map(
+                (i) => `
+              <div style="padding:6px 8px;border-radius:6px;font-size:12px;border:1px solid var(--border);background:${i.severity === 'error' ? 'rgba(239,68,68,0.08)' : 'rgba(245,158,11,0.08)'};">
+                <span class="status-pill ${i.severity === 'error' ? 'st-err' : 'st-pending'}">${i.severity === 'error' ? 'ERROR' : 'WARN'}</span>
+                ${i.file ? `<code>${escHtml(i.file)}${i.line ? `:${i.line}` : ''}</code> ` : ''}
+                <span>${escHtml(i.message)}</span>
+              </div>
+            `,
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+      <details ${cs.issues.length === 0 ? 'open' : ''}>
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:600;margin-bottom:6px;">查看完整编译终端输出</summary>
+        <pre style="background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;font-size:11.5px;max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-all;">${escHtml(cs.logTail || '（无日志输出）')}</pre>
+      </details>
+    `,
+    680,
+  );
+}
+
+// =========================================================================
+// Rendering Helpers
 // =========================================================================
 
 function toPlainPreview(raw: string): string {
@@ -738,6 +1960,7 @@ function renderThreadMessages(note: NoteRecord): string {
 }
 
 function renderInlineCardsForTarget(targetKind: NoteRecord['targetKind'], targetId: string): string {
+  if (state.historicalTargetDoc) return '';
   const matched = state.notes.filter((n) => n.targetKind === targetKind && n.targetId === targetId);
   if (!matched.length) return '';
 
@@ -787,6 +2010,11 @@ function renderInlineCardsForTarget(targetKind: NoteRecord['targetKind'], target
                 <div class="followup-row">
                   <input class="followup-input" type="text" placeholder="${n.messages.length ? '输入追问并发送给 Agent...' : '输入问题直接发给 Agent...'}" data-inline-followup="${escHtml(n.id)}" />
                   <button class="mini-btn" data-action="send-inline-followup" data-note-id="${escHtml(n.id)}">🤖 ${n.messages.length ? '追问' : '发给 Agent'}</button>
+                  ${
+                    state.paper?.sourceType === 'latex'
+                      ? `<button class="mini-btn" data-action="revise-from-note" data-note-id="${escHtml(n.id)}" data-variants="1">✨ 提修改提案</button>`
+                      : ''
+                  }
                   <button class="mini-btn" data-action="focus-drawer-note" data-note-id="${escHtml(n.id)}">在右侧编辑</button>
                 </div>
               </div>
@@ -798,111 +2026,258 @@ function renderInlineCardsForTarget(targetKind: NoteRecord['targetKind'], target
   `;
 }
 
-function renderBlock(blk: ContentBlock, sec: Section): string {
+function renderTexInlineEditor(blk: ContentBlock): string {
+  if (state.editingTexBlockId !== blk.id) return '';
+  return `
+    <div class="tex-editor-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-size:12px;">
+        <strong></> 编辑原始 LaTeX · <code>${escHtml(blk.sourceSpan?.fileRelPath || '')}${blk.sourceSpan ? `:${blk.sourceSpan.startLine}-${blk.sourceSpan.endLine}` : ''}</code></strong>
+        <span style="color:var(--text-soft);">保存后自动原子写回 .tex 并记入持久化撤销栈</span>
+      </div>
+      <textarea class="tex-editor-ta" id="texEditorRaw">${escHtml(state.editingTexDraftRaw)}</textarea>
+      <div style="margin-top:6px;">
+        <input id="texEditorZh" class="followup-input" style="width:100%;" type="text" value="${escHtml(state.editingTexDraftZh)}" placeholder="可选：同步更新此段中文译文（留空或未改动则自动标记旧译文待同步）" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:8px;">
+        <button class="mini-btn" data-action="cancel-edit-tex">取消</button>
+        <button class="mini-btn accept" data-action="save-edit-tex" data-block-id="${escHtml(blk.id)}" ${state.savingTexBlock ? 'disabled' : ''}>
+          ${state.savingTexBlock ? '正在写回...' : '💾 保存写回 .tex'}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOnly: boolean): string {
+  const isLatex = doc.sourceType === 'latex';
+  const canEditTex = isLatex && !readOnly && Boolean(blk.sourceSpan && blk.rawTex !== undefined);
+
   if (blk.type === 'figure') {
-    const key = state.paper && blk.figureFile ? `${state.paper.paperId}:${blk.figureFile}` : '';
+    const key = blk.figureFile ? `${doc.paperId}:${blk.figureFile}` : '';
     const cachedSrc = key ? state.figureCache[key] : '';
+    const capEnHtml = isLatex ? renderAcademicText(blk.captionEn || blk.en, doc.bibEntries) : escHtml(blk.captionEn || blk.en);
     return `
       <div class="fig-box" id="blk-${escHtml(blk.id)}">
-        <div class="fig-img-wrap" data-action="zoom-fig" data-fig-key="${escHtml(key)}" data-cap="${escHtml(blk.captionZh || blk.captionEn || blk.en)}">
-          ${
-            cachedSrc
-              ? `<img data-fig-key="${escHtml(key)}" src="${cachedSrc}" alt="${escHtml(blk.captionEn || blk.en)}" />`
-              : `<img data-fig-key="${escHtml(key)}" src="" alt="加载原图中..." style="min-height:60px;" />`
-          }
-        </div>
+        ${
+          blk.figureFile
+            ? `<div class="fig-img-wrap" data-action="zoom-fig" data-fig-key="${escHtml(key)}" data-cap="${escHtml(blk.captionZh || blk.captionEn || blk.en)}">
+                ${
+                  cachedSrc
+                    ? `<img data-fig-key="${escHtml(key)}" src="${cachedSrc}" alt="${escHtml(blk.captionEn || blk.en)}" />`
+                    : `<img data-fig-key="${escHtml(key)}" src="" alt="加载原图中..." style="min-height:60px;" />`
+                }
+              </div>`
+            : `<div style="padding:14px;text-align:center;color:var(--text-soft);border:1px dashed var(--border);border-radius:7px;font-size:12.5px;">🖼 LaTeX 图表块（未在本地找到图片文件：<code>${escHtml(String(blk.meta?.graphicsArg || blk.id))}</code>）</div>`
+        }
         <div class="fig-cap">
-          <div class="cap-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="caption">${escHtml(blk.captionEn || blk.en)}</div>
+          <div class="cap-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="caption">${capEnHtml}</div>
           <div class="cap-zh">${
             blk.captionZh
-              ? escHtml(blk.captionZh)
+              ? `${blk.zhStale ? `<div class="stale-banner"><span>图注英文已修改，译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 重译</button></div>` : ''}${escHtml(blk.captionZh)}`
               : `<div class="untranslated-box"><span>尚未翻译图注</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此图注</button></div>`
           }</div>
         </div>
-        <div style="margin-top:8px;display:flex;gap:6px;">
-          <button class="mini-btn" data-action="add-direct-note" data-kind="figure" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml((blk.captionEn || blk.en).slice(0, 42))}">✎ 对此图做笔记</button>
-        </div>
+        ${
+          !readOnly
+            ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="mini-btn" data-action="add-direct-note" data-kind="figure" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml((blk.captionEn || blk.en).slice(0, 42))}">✎ 对此图做笔记</button>
+                ${canEditTex ? `<button class="mini-btn" data-action="toggle-edit-tex" data-block-id="${escHtml(blk.id)}">&lt;/&gt; 源码/微调</button>` : ''}
+              </div>`
+            : ''
+        }
+        ${!readOnly ? renderTexInlineEditor(blk) : ''}
+        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds) : ''}
         ${renderInlineCardsForTarget('figure', blk.id)}
       </div>
     `;
   }
 
+  const enHtml =
+    blk.type === 'equation'
+      ? renderEquationBlock(blk.rawTex || blk.en)
+      : isLatex
+        ? renderAcademicText(blk.en, doc.bibEntries)
+        : escHtml(blk.en);
+
   return `
     <div class="bi-block-wrap" id="blk-${escHtml(blk.id)}">
+      ${
+        canEditTex
+          ? `
+        <div class="block-toolbar">
+          <span style="font-size:10.5px;color:var(--text-soft);margin-right:auto;font-family:monospace;">${escHtml(blk.id)}${blk.sourceSpan ? ` · L${blk.sourceSpan.startLine}` : ''}</span>
+          <button class="mini-btn" data-action="toggle-edit-tex" data-block-id="${escHtml(blk.id)}">${state.editingTexBlockId === blk.id ? '收起源码' : '&lt;/&gt; 源码/微调'}</button>
+          <button class="mini-btn" data-action="quick-revise-block" data-block-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}">✨ 请 Agent 改此段</button>
+          <button class="mini-btn" data-action="add-direct-note" data-kind="block" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✎ 批注</button>
+        </div>
+      `
+          : ''
+      }
       <div class="bi-row">
-        <div class="bi-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="en">${escHtml(blk.en)}</div>
+        <div class="bi-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="en">${enHtml}</div>
         <div class="bi-zh" ${blk.zh ? `data-hl-block="${escHtml(blk.id)}" data-hl-lang="zh"` : ''}>
           ${
             blk.zh
-              ? escHtml(blk.zh)
-              : `<div class="untranslated-box"><span>暂无中文对照</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此段</button></div>`
+              ? `${
+                  blk.zhStale && !readOnly
+                    ? `<div class="stale-banner"><span>英文已改动，中文译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 同步译文</button></div>`
+                    : ''
+                }${escHtml(blk.zh)}`
+              : blk.type === 'equation'
+                ? `<div style="font-size:12px;color:var(--text-soft);font-style:italic;">（公式块 — 如需文字解读可点击批注或划词提问）</div>`
+                : `<div class="untranslated-box"><span>暂无中文对照</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此段</button>` : ''}</div>`
           }
         </div>
       </div>
+      ${!readOnly ? renderTexInlineEditor(blk) : ''}
+      ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds) : ''}
       ${renderInlineCardsForTarget('block', blk.id)}
     </div>
   `;
 }
 
 function renderReaderTab(): string {
-  const paper = state.paper;
-  if (!paper) {
+  const livePaper = state.paper;
+  if (!livePaper) {
     return renderLibraryTab();
   }
 
-  const untranslatedAll = paper.sections.some((s) =>
-    s.blocks.some((b) => (b.type === 'figure' ? !b.captionZh : !b.zh)),
+  // Diff mode view (Writing mode only)
+  if (state.workspaceMode === 'write' && state.diffMode !== 'off') {
+    const baseVer = state.versions.find((v) => v.id === state.baseRef);
+    const targetVer = state.versions.find((v) => v.id === state.targetRef);
+    return `
+      <div class="container">
+        ${
+          state.focusChapterFile
+            ? `<div class="notice-banner notice-row notice-info"><span>📂 当前仅对比章节文件：<code>${escHtml(state.focusChapterFile)}</code></span><button class="mini-btn" data-action="focus-chapter" data-chapter="">查看整篇对比</button></div>`
+            : ''
+        }
+        ${
+          state.loadingDiff
+            ? `<div class="card" style="text-align:center;color:var(--text-soft);padding:34px;">⏳ 正在计算版本差异...</div>`
+            : renderDiffView({
+                pairs: state.diffPairs,
+                diffMode: state.diffMode,
+                viewMode: state.viewMode,
+                onlyChanged: state.diffOnlyChanged,
+                focusChapterFile: state.focusChapterFile,
+                baseLabel: baseVer?.label || state.baseRef,
+                targetLabel: targetVer?.label || state.targetRef,
+                bibEntries: livePaper.bibEntries,
+              })
+        }
+      </div>
+    `;
+  }
+
+  const readOnly = Boolean(state.historicalTargetDoc);
+  const doc = state.historicalTargetDoc || livePaper;
+  const isLatex = doc.sourceType === 'latex';
+
+  const hasAbstractSection = doc.sections.some(
+    (s) => s.id === 'sec_abstract' || s.titleEn.trim().toLowerCase() === 'abstract',
   );
+  const visibleSections = state.focusChapterFile
+    ? doc.sections
+        .map((s) => {
+          const blocks = s.blocks.filter(
+            (b) => (b.sourceSpan?.fileRelPath || s.sourceFile) === state.focusChapterFile,
+          );
+          return s.sourceFile === state.focusChapterFile || blocks.length > 0 ? { ...s, blocks } : null;
+        })
+        .filter((s): s is Section => s !== null)
+    : doc.sections;
+
+  const untranslatedAll = visibleSections.some((s) =>
+    s.blocks.some((b) => b.type !== 'equation' && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale)),
+  );
+  const targetVer = state.versions.find((v) => v.id === state.targetRef);
 
   return `
     <div class="container">
       ${
-        !state.canSendMessage
-          ? `<div class="notice-banner notice-info">当前处于全局独立视图（无对话上下文）。如需点击「🤖 发给 Agent」直接对话并自动回填，请从侧边栏 <strong>+</strong> 打开 Paper Reader 面板。</div>`
+        readOnly
+          ? `
+        <div class="notice-banner notice-row notice-warn">
+          <span>🕰 正在只读预览历史版本：<strong>${escHtml(targetVer?.label || state.targetRef)}</strong></span>
+          <div style="display:flex;gap:6px;">
+            <button class="mini-btn" data-action="set-diff-mode" data-diff-mode="inline">切到行内 Diff</button>
+            <button class="mini-btn active" data-action="back-to-working">↩ 回到当前工作区</button>
+          </div>
+        </div>
+      `
           : ''
       }
       ${
-        paper.promptInjectionNotice
-          ? `<div class="notice-banner notice-warn"><span>🛡 ${escHtml(paper.promptInjectionNotice)}</span></div>`
+        state.focusChapterFile
+          ? `
+        <div class="notice-banner notice-row notice-info">
+          <span>📂 分章专注模式：<code>${escHtml(state.focusChapterFile)}</code></span>
+          <div style="display:flex;gap:6px;">
+            ${
+              !readOnly && isLatex
+                ? `<button class="mini-btn" data-action="quick-revise-chapter" data-chapter="${escHtml(state.focusChapterFile)}">✨ 请 Agent 修改本章</button>`
+                : ''
+            }
+            <button class="mini-btn" data-action="focus-chapter" data-chapter="">显示整篇论文</button>
+          </div>
+        </div>
+      `
           : ''
       }
+      ${
+        doc.promptInjectionNotice
+          ? `<div class="notice-banner notice-warn">🛡 ${escHtml(doc.promptInjectionNotice)}</div>`
+          : ''
+      }
+      ${!readOnly && isLatex ? renderProposalStickyBar(state.proposals) : ''}
 
       <div class="card">
-        <h1 class="paper-title-en">${escHtml(paper.titleEn)}</h1>
-        ${paper.titleZh ? `<div class="paper-title-zh">${escHtml(paper.titleZh)}</div>` : ''}
+        <h1 class="paper-title-en">${escHtml(doc.titleEn)}</h1>
+        ${doc.titleZh ? `<div class="paper-title-zh">${escHtml(doc.titleZh)}</div>` : ''}
         <div class="paper-meta">
-          <span>ID: <code>${escHtml(paper.paperId)}</code></span>
-          <span>模式: ${paper.importMode === 'bilingual' ? '完整中英对照' : '快速英文 + 按需翻译'}</span>
+          <span class="status-pill ${isLatex ? 'st-answered' : 'st-draft'}">${isLatex ? 'LaTeX 分章工程' : 'PDF 阅读'}</span>
+          <span>ID: <code>${escHtml(doc.paperId)}</code></span>
+          ${isLatex && doc.latex ? `<span>主文件: <code>${escHtml(doc.latex.mainTexRelPath)}</code> (${doc.latex.chapterFiles.length} 个 .tex)</span>` : ''}
           ${
-            untranslatedAll
-              ? `<button class="mini-btn" data-action="translate-section" data-sec-id="" data-label="整篇未译内容">🌐 补全中文对照</button>`
+            !readOnly && untranslatedAll
+              ? `<button class="mini-btn" data-action="translate-section" data-sec-id="" data-label="整篇未译/过期内容">🌐 补全中文对照</button>`
               : ''
           }
-          <button class="mini-btn" data-action="add-direct-note" data-kind="general" data-target-id="paper" data-sec-id="" data-label="总体评价">✎ 添加总体笔记</button>
+          ${
+            !readOnly
+              ? `<button class="mini-btn" data-action="add-direct-note" data-kind="general" data-target-id="paper" data-sec-id="" data-label="总体评价">✎ 添加总体笔记</button>`
+              : ''
+          }
         </div>
       </div>
 
       ${
-        paper.abstractEn
+        doc.abstractEn && !hasAbstractSection && !state.focusChapterFile
           ? `
         <div class="card" id="sec-abstract">
           <div class="sec-head">
             <div>
               <h2 class="sec-en">Abstract</h2>
-              <div class="sec-tools">
-                <button class="mini-btn" data-action="add-direct-note" data-kind="section" data-target-id="abstract" data-sec-id="abstract" data-label="Abstract">✎ 记笔记</button>
-                ${!paper.abstractZh ? `<button class="mini-btn" data-action="translate-block" data-sec-id="abstract" data-block-id="abstract">🌐 译摘要</button>` : ''}
-              </div>
+              ${
+                !readOnly
+                  ? `<div class="sec-tools">
+                      <button class="mini-btn" data-action="add-direct-note" data-kind="section" data-target-id="abstract" data-sec-id="abstract" data-label="Abstract">✎ 记笔记</button>
+                      ${!doc.abstractZh ? `<button class="mini-btn" data-action="translate-block" data-sec-id="abstract" data-block-id="abstract">🌐 译摘要</button>` : ''}
+                    </div>`
+                  : ''
+              }
             </div>
             <h2 class="sec-zh">摘要</h2>
           </div>
           <div class="bi-row">
-            <div class="bi-en" data-hl-block="abstract" data-hl-lang="en">${escHtml(paper.abstractEn)}</div>
-            <div class="bi-zh" ${paper.abstractZh ? 'data-hl-block="abstract" data-hl-lang="zh"' : ''}>
+            <div class="bi-en" data-hl-block="abstract" data-hl-lang="en">${isLatex ? renderAcademicText(doc.abstractEn, doc.bibEntries) : escHtml(doc.abstractEn)}</div>
+            <div class="bi-zh" ${doc.abstractZh ? 'data-hl-block="abstract" data-hl-lang="zh"' : ''}>
               ${
-                paper.abstractZh
-                  ? escHtml(paper.abstractZh)
-                  : `<div class="untranslated-box"><span>暂无摘要翻译</span><button class="mini-btn" data-action="translate-block" data-sec-id="abstract" data-block-id="abstract">🌐 译摘要</button></div>`
+                doc.abstractZh
+                  ? escHtml(doc.abstractZh)
+                  : `<div class="untranslated-box"><span>暂无摘要翻译</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="abstract" data-block-id="abstract">🌐 译摘要</button>` : ''}</div>`
               }
             </div>
           </div>
@@ -912,28 +2287,42 @@ function renderReaderTab(): string {
           : ''
       }
 
-      ${paper.sections
+      ${visibleSections
         .map((sec) => {
-          const hasUntranslated = sec.blocks.some((b) => (b.type === 'figure' ? !b.captionZh : !b.zh));
+          const hasUntranslated = sec.blocks.some(
+            (b) => b.type !== 'equation' && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale),
+          );
           const headingTag = sec.level === 2 ? 'h3' : 'h2';
           return `
             <div class="card" id="sec-${escHtml(sec.id)}">
               <div class="sec-head ${sec.level === 2 ? 'sub' : ''}">
                 <div>
-                  <${headingTag} class="sec-en">${escHtml(sec.titleEn)}</${headingTag}>
-                  <div class="sec-tools">
-                    <button class="mini-btn" data-action="add-direct-note" data-kind="section" data-target-id="${escHtml(sec.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✎ 本节记笔记</button>
-                    ${
-                      hasUntranslated
-                        ? `<button class="mini-btn" data-action="translate-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">🌐 译本节</button>`
-                        : ''
-                    }
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                    <${headingTag} class="sec-en">${escHtml(sec.titleEn)}</${headingTag}>
+                    ${sec.sourceFile ? `<span class="sec-file-pill">${escHtml(sec.sourceFile)}</span>` : ''}
                   </div>
+                  ${
+                    !readOnly
+                      ? `<div class="sec-tools">
+                          <button class="mini-btn" data-action="add-direct-note" data-kind="section" data-target-id="${escHtml(sec.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✎ 本节记笔记</button>
+                          ${
+                            isLatex
+                              ? `<button class="mini-btn" data-action="quick-revise-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✨ 请 Agent 改本节</button>`
+                              : ''
+                          }
+                          ${
+                            hasUntranslated
+                              ? `<button class="mini-btn" data-action="translate-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">🌐 译本节</button>`
+                              : ''
+                          }
+                        </div>`
+                      : ''
+                  }
                 </div>
                 <${headingTag} class="sec-zh">${escHtml(sec.titleZh || sec.titleEn)}</${headingTag}>
               </div>
               ${renderInlineCardsForTarget('section', sec.id)}
-              ${sec.blocks.map((blk) => renderBlock(blk, sec)).join('')}
+              ${sec.blocks.map((blk) => renderBlock(blk, sec, doc, readOnly)).join('')}
             </div>
           `;
         })
@@ -944,17 +2333,32 @@ function renderReaderTab(): string {
 
 function renderReportsTab(): string {
   if (!state.paper) return renderLibraryTab();
+  const isWrite = state.workspaceMode === 'write' && isWritePaper(state.paper);
+  const kindMeta: Record<ReportRecord['kind'], { label: string; cls: string }> = {
+    review: { label: '审稿意见', cls: 'st-pending' },
+    reading_notes: { label: '精读笔记', cls: 'st-answered' },
+    rebuttal: { label: 'Rebuttal', cls: 'st-ripple' },
+    changelog: { label: '版本修订日志', cls: 'st-draft' },
+  };
+
   return `
     <div class="container">
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
           <div>
-            <h2 style="margin:0 0 4px;font-size:17px;">📝 总结与审稿意见</h2>
-            <div style="font-size:12.5px;color:var(--text-soft);">针对《${escHtml(state.paper.titleEn)}》持久化保存的最终报告</div>
+            <h2 style="margin:0 0 4px;font-size:17px;">${isWrite ? '📝 审稿、Rebuttal 与版本修订日志' : '📝 精读笔记与审稿意见'}</h2>
+            <div style="font-size:12.5px;color:var(--text-soft);">针对《${escHtml(state.paper.titleEn)}》持久化保存的报告与草稿</div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px;">
             <button class="icon-btn primary" data-action="synth-kind" data-kind="review">⚖️ 一键生成审稿意见</button>
-            <button class="icon-btn" data-action="synth-kind" data-kind="reading_notes">📖 一键生成精读笔记</button>
+            ${
+              isWrite
+                ? `
+              ${state.reviews.items.length > 0 ? `<button class="icon-btn" data-action="generate-rebuttal">📝 导 Rebuttal</button>` : ''}
+              ${state.baseRef ? `<button class="icon-btn" data-action="generate-changelog">📜 导修订日志</button>` : ''}
+            `
+                : `<button class="icon-btn" data-action="synth-kind" data-kind="reading_notes">📖 一键生成精读笔记</button>`
+            }
             <button class="icon-btn" data-action="new-manual-report">+ 手动新建</button>
           </div>
         </div>
@@ -966,11 +2370,12 @@ function renderReportsTab(): string {
           : state.reports
               .map((rep) => {
                 const isEditing = state.editingReportId === rep.id;
+                const km = kindMeta[rep.kind] || kindMeta.review;
                 return `
                   <div class="card" data-report-id="${escHtml(rep.id)}">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;border-bottom:1px solid var(--border-soft);padding-bottom:8px;">
                       <div>
-                        <span class="status-pill ${rep.kind === 'review' ? 'st-pending' : 'st-answered'}">${rep.kind === 'review' ? '审稿意见' : '精读笔记'}</span>
+                        <span class="status-pill ${km.cls}">${km.label}</span>
                         <strong style="margin-left:6px;">${escHtml(rep.title)}</strong>
                         <span style="margin-left:8px;font-size:11.5px;color:var(--text-soft);">${new Date(rep.updatedAt).toLocaleString()}</span>
                       </div>
@@ -1001,40 +2406,84 @@ function renderReportsTab(): string {
 }
 
 function renderLibraryTab(): string {
+  const isWrite = state.workspaceMode === 'write';
+  const modePapers = getPapersForMode(state.workspaceMode);
+  const otherMode: WorkspaceMode = isWrite ? 'read' : 'write';
+  const otherCount = getPapersForMode(otherMode).length;
+
   return `
     <div class="container">
-      <div class="card">
-        <h2 style="margin:0 0 8px;font-size:17px;">📥 导入新 PDF 到 Paper Reader</h2>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <input id="importPdfPath" class="followup-input" type="text" placeholder="输入本地 PDF 绝对路径，例如 D:\\papers\\example.pdf" />
-          <input id="importPdfTitle" class="followup-input" type="text" placeholder="可选：自定义论文英文标题（留空则自动从 PDF 首页识别）" />
-          <div style="display:flex;flex-wrap:wrap;gap:8px;">
-            <button class="icon-btn primary" data-action="import-fast" ${state.importingFast ? 'disabled' : ''}>
-              ${state.importingFast ? '⏳ 正在解析 PDF...' : '⚡ 快速导入（秒级解析英文+原图，按需翻译）'}
-            </button>
-            <button class="icon-btn" data-action="import-bilingual">🌐 交由 Agent 完整中英对照导入</button>
+      ${
+        isWrite
+          ? `
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <h2 style="margin:0;font-size:17px;">✍ 导入分章 LaTeX 写作工程</h2>
+            <button class="mini-btn" data-action="set-workspace-mode" data-mode="read">切到 📖 读论文模式${otherCount > 0 ? ` (${otherCount} 篇)` : ''}</button>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-soft);margin-bottom:8px;">
+            自动展开 <code>\\input</code> / <code>\\include</code> 分章 <code>.tex</code>、<code>.bib</code> 参考文献与本地图表；支持 Git 版本对比、四栏中英 Diff、内联 AI 修改提案、一键编译与模拟顶会审稿。
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <input id="importLatexDir" class="followup-input" type="text" placeholder="输入本地 LaTeX 工程根目录绝对路径，例如 D:\\papers\\my-www2026" />
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="importLatexMain" class="followup-input" style="flex:1;min-width:180px;" type="text" placeholder="可选：主 .tex 相对路径（留空自动识别 main.tex）" />
+              <input id="importLatexTitle" class="followup-input" style="flex:1;min-width:180px;" type="text" placeholder="可选：自定义论文标题（留空读取 \\title{}）" />
+            </div>
+            <div>
+              <button class="icon-btn primary" data-action="import-latex" ${state.importingLatex ? 'disabled' : ''}>
+                ${state.importingLatex ? '⏳ 正在解析 LaTeX 工程...' : '⚡ 导入分章 LaTeX 工程'}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      `
+          : `
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <h2 style="margin:0;font-size:17px;">📖 导入阅读 / 审稿 PDF</h2>
+            <button class="mini-btn" data-action="set-workspace-mode" data-mode="write">切到 ✍ 写论文模式${otherCount > 0 ? ` (${otherCount} 项)` : ''}</button>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-soft);margin-bottom:8px;">
+            专注精读与论文审稿：支持中英对照、划词多高亮批注、问答与一键生成精读笔记 / 审稿意见，界面清爽无写作/Diff 干扰。
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <input id="importPdfPath" class="followup-input" type="text" placeholder="输入本地 PDF 绝对路径，例如 D:\\papers\\example.pdf" />
+            <input id="importPdfTitle" class="followup-input" type="text" placeholder="可选：自定义论文英文标题（留空则自动从 PDF 首页识别）" />
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <button class="icon-btn primary" data-action="import-fast" ${state.importingFast ? 'disabled' : ''}>
+                ${state.importingFast ? '⏳ 正在解析 PDF...' : '⚡ 快速导入（秒级解析英文+原图，按需翻译）'}
+              </button>
+              <button class="icon-btn" data-action="import-bilingual">🌐 交由 Agent 完整中英对照导入</button>
+            </div>
+          </div>
+        </div>
+      `
+      }
 
       <div class="card">
-        <h2 style="margin:0 0 12px;font-size:17px;">📚 我的论文书库 (${state.library.length})</h2>
+        <h2 style="margin:0 0 12px;font-size:17px;">${isWrite ? `📂 我的 LaTeX 写作工程 (${modePapers.length})` : `📚 我的阅读 / 审稿书库 (${modePapers.length})`}</h2>
         ${
-          state.library.length === 0
-            ? `<div style="color:var(--text-soft);padding:20px 0;">书库暂无文章。上方输入本地 PDF 路径即可开始使用，或在对话里把 PDF 路径发给 Agent。</div>`
-            : state.library
+          modePapers.length === 0
+            ? `<div style="color:var(--text-soft);padding:20px 0;">${isWrite ? '暂无 LaTeX 写作工程。上方输入本地工程目录即可开始写作与版本对比。' : '书库暂无 PDF 论文。上方输入本地 PDF 路径即可开始精读与审稿。'}</div>`
+            : modePapers
                 .map(
                   (p) => `
                 <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--border-soft);">
                   <div style="min-width:220px;flex:1;">
-                    <div style="font-weight:700;">${escHtml(p.titleEn)}</div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="status-pill ${p.sourceType === 'latex' ? 'st-answered' : 'st-draft'}">${p.sourceType === 'latex' ? 'LaTeX' : 'PDF'}</span>
+                      <span style="font-weight:700;">${escHtml(p.titleEn)}</span>
+                      ${isWrite && p.pendingProposalCount ? `<span class="badge">${p.pendingProposalCount} 待审修改</span>` : ''}
+                      ${isWrite && p.compiledPageCount ? `<span class="page-pill">📄 ${p.compiledPageCount} 页</span>` : ''}
+                    </div>
                     ${p.titleZh ? `<div style="font-size:12.5px;color:var(--accent);">${escHtml(p.titleZh)}</div>` : ''}
                     <div style="font-size:12px;color:var(--text-soft);margin-top:2px;">
                       ${p.sectionCount} 节 · ${p.figureCount} 图 · ${p.noteCount} 条笔记 (${p.unansweredCount} 未答) · ${p.reportCount} 份报告
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;">
-                    <button class="icon-btn primary" data-action="open-paper" data-paper-id="${escHtml(p.paperId)}">打开阅读</button>
+                    <button class="icon-btn primary" data-action="open-paper" data-paper-id="${escHtml(p.paperId)}">${isWrite ? '打开写作' : '打开阅读'}</button>
                     <button class="icon-btn" data-action="export-paper-md" data-paper-id="${escHtml(p.paperId)}">⬇ 导出 MD</button>
                     <button class="icon-btn" data-action="delete-paper" data-paper-id="${escHtml(p.paperId)}">删除</button>
                   </div>
@@ -1065,134 +2514,212 @@ function renderNotesDrawer(): string {
     n.messages.filter((m) => m.role === 'assistant').map((m) => m.id),
   );
   const anyExpandedReply = assistantMsgIds.some((id) => !state.collapsedMsgIds.has(id));
+  const isLatex = state.workspaceMode === 'write' && state.paper.sourceType === 'latex';
+  const activeDrawerTab: DrawerTab = isLatex ? state.drawerTab : 'notes';
 
   return `
-    <aside class="notes-drawer" aria-label="笔记与问答面板">
-      <div class="drawer-head">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <strong style="font-size:13.5px;">✎ 笔记与问答 (${state.notes.length})</strong>
-          <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text-muted);" title="开启后点击发给 Agent 将在后台新对话执行，不占用当前窗口">
-            <input type="checkbox" id="bgAskToggle" ${state.backgroundAsk ? 'checked' : ''} /> 后台静默问
-          </label>
-        </div>
-        <div class="drawer-actions">
-          <button class="mini-btn" data-action="add-direct-note" data-kind="general" data-target-id="paper" data-sec-id="" data-label="总体评价">+ 总体笔记</button>
-          <button class="mini-btn" data-action="batch-ask">🤖 批量发未答</button>
-          ${
-            assistantMsgIds.length > 0
-              ? `<button class="mini-btn" data-action="toggle-all-replies">${anyExpandedReply ? '↕ 折叠回答' : '↕ 展开回答'}</button>`
-              : ''
-          }
-          <button class="mini-btn" data-action="open-synth">✨ 一键总结</button>
-          <button class="mini-btn" data-action="copy-all-md">📋 复制 MD</button>
-          <button class="mini-btn" data-action="refresh-poll">🔄 同步</button>
-        </div>
-      </div>
-
-      <div class="drawer-filters">
-        <button class="chip ${state.filterTag === 'all' ? 'active' : ''}" data-action="filter-tag" data-tag-id="all">全部标签</button>
-        ${state.settings.tags
-          .map(
-            (t) => `<button class="chip ${state.filterTag === t.id ? 'active' : ''}" data-action="filter-tag" data-tag-id="${escHtml(t.id)}"><span class="dot dot-${escHtml(t.color)}"></span>${escHtml(t.label)}</button>`,
-          )
-          .join('')}
-        <button class="chip ${state.filterStatus === 'unanswered' ? 'active' : ''}" data-action="filter-status" data-status="unanswered">待答</button>
-        <button class="chip ${state.filterStatus === 'answered' ? 'active' : ''}" data-action="filter-status" data-status="answered">已答</button>
-      </div>
-
+    <aside class="notes-drawer" aria-label="${isLatex ? '右侧协作面板' : '右侧笔记与问答面板'}">
       ${
-        appendNote
+        isLatex
           ? `
-        <div class="notice-banner notice-info" style="margin:6px 10px 0;padding:6px 10px;border-radius:7px;">
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📌 划词自动追加到「${escHtml(appendNote.comment.slice(0, 16) || appendNote.sectionLabel)}」</span>
-          <button class="mini-btn" data-action="exit-append-mode">完成</button>
+        <div class="drawer-tabs">
+          <button class="drawer-tab ${activeDrawerTab === 'notes' ? 'active' : ''}" data-action="set-drawer-tab" data-drawer-tab="notes">✎ 批注 (${state.notes.length})</button>
+          <button class="drawer-tab ${activeDrawerTab === 'reviews' ? 'active' : ''}" data-action="set-drawer-tab" data-drawer-tab="reviews">⚖ 模拟审稿 (${state.reviews.items.length})</button>
+          <button class="drawer-tab ${activeDrawerTab === 'lint' ? 'active' : ''}" data-action="set-drawer-tab" data-drawer-tab="lint">🩺 体检${state.lintIssues.length ? ` (${state.lintIssues.length})` : ''}</button>
         </div>
       `
           : ''
       }
 
-      <div class="drawer-list">
+      ${
+        activeDrawerTab === 'notes'
+          ? `
+        <div class="drawer-head">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <strong style="font-size:13px;">${isLatex ? '批注与问答' : `笔记与问答 (${state.notes.length})`}</strong>
+            ${
+              state.canSendMessage
+                ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text-muted);" title="开启后点击发给 Agent 将在后台新对话执行，不占用当前窗口">
+                    <input type="checkbox" id="bgAskToggle" ${state.backgroundAsk ? 'checked' : ''} /> 后台静默问
+                  </label>`
+                : ''
+            }
+          </div>
+          <div class="drawer-actions">
+            <button class="mini-btn" data-action="add-direct-note" data-kind="general" data-target-id="paper" data-sec-id="" data-label="总体评价">+ 总体笔记</button>
+            <button class="mini-btn" data-action="batch-ask">🤖 批量发未答</button>
+            ${
+              assistantMsgIds.length > 0
+                ? `<button class="mini-btn" data-action="toggle-all-replies">${anyExpandedReply ? '↕ 折叠回答' : '↕ 展开回答'}</button>`
+                : ''
+            }
+            <button class="mini-btn" data-action="open-synth">✨ 一键总结</button>
+            <button class="mini-btn" data-action="copy-all-md">📋 复制 MD</button>
+            <button class="mini-btn" data-action="refresh-poll">🔄 同步</button>
+          </div>
+        </div>
+
+        <div class="drawer-filters">
+          <button class="chip ${state.filterTag === 'all' ? 'active' : ''}" data-action="filter-tag" data-tag-id="all">全部标签</button>
+          ${state.settings.tags
+            .map(
+              (t) => `<button class="chip ${state.filterTag === t.id ? 'active' : ''}" data-action="filter-tag" data-tag-id="${escHtml(t.id)}"><span class="dot dot-${escHtml(t.color)}"></span>${escHtml(t.label)}</button>`,
+            )
+            .join('')}
+          <button class="chip ${state.filterStatus === 'unanswered' ? 'active' : ''}" data-action="filter-status" data-status="unanswered">待答</button>
+          <button class="chip ${state.filterStatus === 'answered' ? 'active' : ''}" data-action="filter-status" data-status="answered">已答</button>
+        </div>
+
         ${
-          filtered.length === 0
-            ? `<div style="text-align:center;color:var(--text-soft);font-size:12.5px;padding:30px 10px;">暂无符合条件的笔记。<br/>可在正文划词高亮，或点击每节标题下的「✎ 记笔记」。</div>`
-            : filtered
-                .map((n) => {
-                  const tag = getTagDef(n.tagId);
-                  const isLock = state.appendTargetNoteId === n.id;
-                  const statusBadge =
-                    n.status === 'pending_agent'
-                      ? '<span class="status-pill st-pending">等待 Agent</span>'
-                      : n.status === 'answered'
-                        ? '<span class="status-pill st-answered">已回答</span>'
-                        : '';
-                  return `
-                    <div class="note-card ${state.activeNoteId === n.id ? 'active-card' : ''}" data-note-id="${escHtml(n.id)}" style="border-left-color:var(--tag-${escHtml(tag.color)}-fg);">
-                      <div class="note-card-top">
-                        <span class="note-sec-link" data-action="jump-note" data-note-id="${escHtml(n.id)}">§ ${escHtml(n.sectionLabel || '总体')}</span>
-                        <div style="display:flex;align-items:center;gap:4px;">
-                          ${statusBadge}
-                          <select class="mini-btn" data-action="change-note-tag" data-note-id="${escHtml(n.id)}">
-                            ${state.settings.tags
-                              .map(
-                                (t) => `<option value="${escHtml(t.id)}" ${t.id === n.tagId ? 'selected' : ''}>${escHtml(t.label)}</option>`,
-                              )
-                              .join('')}
-                          </select>
-                          <button class="mini-btn" data-action="delete-note" data-note-id="${escHtml(n.id)}" title="删除">✕</button>
-                        </div>
-                      </div>
-
-                      ${
-                        n.highlights.length > 0
-                          ? `<div class="note-quotes">${n.highlights
-                              .map(
-                                (h, idx) => `
-                              <div class="note-quote" data-action="jump-hl" data-hl-id="${escHtml(h.hlId)}" data-target-id="${escHtml(n.targetId)}">
-                                ${n.highlights.length > 1 ? `<div style="font-size:10.5px;color:var(--text-soft);">引文 ${idx + 1} · ${escHtml(h.sectionLabel)}</div>` : ''}
-                                <div>“${escHtml(h.quote)}”</div>
-                                <button class="note-quote-rm" data-action="remove-hl" data-note-id="${escHtml(n.id)}" data-hl-id="${escHtml(h.hlId)}" title="仅移除此高亮">✕</button>
-                              </div>
-                            `,
-                              )
-                              .join('')}</div>`
-                          : ''
-                      }
-
-                      <textarea class="note-textarea" data-note-comment="${escHtml(n.id)}" placeholder="输入批注、问题或审稿意见（自动保存）...">${escHtml(n.comment)}</textarea>
-
-                      <div class="note-card-actions">
-                        <button class="mini-btn ${isLock ? 'active' : ''}" data-action="toggle-append-mode" data-note-id="${escHtml(n.id)}">
-                          ${isLock ? '📌 结束追加' : '+ 追加高亮'}
-                        </button>
-                        <button class="mini-btn" style="border-color:var(--accent);color:var(--accent);" data-action="ask-note" data-note-id="${escHtml(n.id)}">
-                          🤖 ${n.messages.length ? '重新提问' : '发给 Agent'}
-                        </button>
-                      </div>
-
-                      ${renderThreadMessages(n)}
-                      ${
-                        n.messages.length > 0
-                          ? `<div class="followup-row">
-                              <input class="followup-input" type="text" placeholder="继续追问..." data-drawer-followup="${escHtml(n.id)}" />
-                              <button class="mini-btn" data-action="send-drawer-followup" data-note-id="${escHtml(n.id)}">发送</button>
-                            </div>`
-                          : ''
-                      }
-                    </div>
-                  `;
-                })
-                .join('')
+          appendNote
+            ? `
+          <div class="notice-banner notice-row notice-info" style="margin:6px 10px 0;padding:6px 10px;border-radius:7px;">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📌 划词自动追加到「${escHtml(appendNote.comment.slice(0, 16) || appendNote.sectionLabel)}」</span>
+            <button class="mini-btn" data-action="exit-append-mode">完成</button>
+          </div>
+        `
+            : ''
         }
-      </div>
+
+        <div class="drawer-list">
+          ${
+            filtered.length === 0
+              ? `<div style="text-align:center;color:var(--text-soft);font-size:12.5px;padding:30px 10px;">暂无符合条件的笔记。<br/>可在正文划词高亮，或点击每节标题下的「✎ 记笔记」。</div>`
+              : filtered
+                  .map((n) => {
+                    const tag = getTagDef(n.tagId);
+                    const isLock = state.appendTargetNoteId === n.id;
+                    const statusBadge =
+                      n.status === 'pending_agent'
+                        ? '<span class="status-pill st-pending">等待 Agent</span>'
+                        : n.status === 'answered'
+                          ? '<span class="status-pill st-answered">已回答</span>'
+                          : '';
+                    return `
+                      <div class="note-card ${state.activeNoteId === n.id ? 'active-card' : ''}" data-note-id="${escHtml(n.id)}" style="border-left-color:var(--tag-${escHtml(tag.color)}-fg);">
+                        <div class="note-card-top">
+                          <span class="note-sec-link" data-action="jump-note" data-note-id="${escHtml(n.id)}">§ ${escHtml(n.sectionLabel || '总体')}</span>
+                          <div style="display:flex;align-items:center;gap:4px;">
+                            ${statusBadge}
+                            <select class="mini-btn" data-action="change-note-tag" data-note-id="${escHtml(n.id)}">
+                              ${state.settings.tags
+                                .map(
+                                  (t) => `<option value="${escHtml(t.id)}" ${t.id === n.tagId ? 'selected' : ''}>${escHtml(t.label)}</option>`,
+                                )
+                                .join('')}
+                            </select>
+                            <button class="mini-btn" data-action="delete-note" data-note-id="${escHtml(n.id)}" title="删除">✕</button>
+                          </div>
+                        </div>
+
+                        ${
+                          n.highlights.length > 0
+                            ? `<div class="note-quotes">${n.highlights
+                                .map(
+                                  (h, idx) => `
+                                <div class="note-quote" data-action="jump-hl" data-hl-id="${escHtml(h.hlId)}" data-target-id="${escHtml(n.targetId)}">
+                                  ${n.highlights.length > 1 ? `<div style="font-size:10.5px;color:var(--text-soft);">引文 ${idx + 1} · ${escHtml(h.sectionLabel)}</div>` : ''}
+                                  <div>“${escHtml(h.quote)}”</div>
+                                  <button class="note-quote-rm" data-action="remove-hl" data-note-id="${escHtml(n.id)}" data-hl-id="${escHtml(h.hlId)}" title="仅移除此高亮">✕</button>
+                                </div>
+                              `,
+                                )
+                                .join('')}</div>`
+                            : ''
+                        }
+
+                        <textarea class="note-textarea" data-note-comment="${escHtml(n.id)}" placeholder="输入批注、修改要求或审稿意见（自动保存）...">${escHtml(n.comment)}</textarea>
+
+                        <div class="note-card-actions">
+                          <button class="mini-btn ${isLock ? 'active' : ''}" data-action="toggle-append-mode" data-note-id="${escHtml(n.id)}">
+                            ${isLock ? '📌 结束追加' : '+ 追加高亮'}
+                          </button>
+                          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                            ${
+                              isLatex
+                                ? `<button class="mini-btn" data-action="revise-from-note" data-note-id="${escHtml(n.id)}" data-variants="1" title="让 Agent 结合此批注直接提交行内修改提案">✨ 提修改</button>
+                                   <button class="mini-btn" data-action="revise-from-note" data-note-id="${escHtml(n.id)}" data-variants="2" title="让 Agent 生成 2 份候选修改方案">✨×2</button>`
+                                : ''
+                            }
+                            <button class="mini-btn" style="border-color:var(--accent);color:var(--accent);" data-action="ask-note" data-note-id="${escHtml(n.id)}">
+                              🤖 ${n.messages.length ? '重问' : '问答'}
+                            </button>
+                          </div>
+                        </div>
+
+                        ${renderThreadMessages(n)}
+                        ${
+                          n.messages.length > 0
+                            ? `<div class="followup-row">
+                                <input class="followup-input" type="text" placeholder="继续追问..." data-drawer-followup="${escHtml(n.id)}" />
+                                <button class="mini-btn" data-action="send-drawer-followup" data-note-id="${escHtml(n.id)}">发送</button>
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      `
+          : activeDrawerTab === 'reviews'
+            ? renderReviewsDrawerTab({
+                paper: state.paper,
+                runs: state.reviews.runs,
+                items: state.reviews.items,
+                jobs: state.reviews.paperReviewJobs,
+                collapsedReviewIds: state.collapsedReviewIds,
+                reviewFilter: state.reviewFilter,
+                baseRef: state.baseRef,
+              })
+            : renderLintDrawerTab(state.lintIssues, state.runningLint)
+      }
     </aside>
   `;
 }
 
 function renderToc(): string {
   if (state.tab !== 'reader' || !state.paper) return '';
-  const figs = state.paper.sections.flatMap((s) => s.blocks.filter((b) => b.type === 'figure'));
+  const doc = state.historicalTargetDoc || state.paper;
+  const figs = doc.sections.flatMap((s) => s.blocks.filter((b) => b.type === 'figure'));
+  const chapterFiles = doc.latex?.chapterFiles || [];
+
+  const pendingByFile = new Map<string, number>();
+  for (const b of state.proposals) {
+    if (b.status !== 'open') continue;
+    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
+    for (const h of v?.hunks || []) {
+      if (h.status === 'pending' && h.fileRelPath) {
+        pendingByFile.set(h.fileRelPath, (pendingByFile.get(h.fileRelPath) || 0) + 1);
+      }
+    }
+  }
+
   return `
     <aside class="toc-pane">
+      ${
+        chapterFiles.length > 1
+          ? `
+        <div class="toc-group">分章文件 (.tex)</div>
+        <a class="toc-link ${!state.focusChapterFile ? 'active' : ''}" data-action="focus-chapter" data-chapter="">
+          <span>📚 整篇论文</span>
+          <span style="font-size:11px;color:var(--text-soft);">${chapterFiles.length}</span>
+        </a>
+        ${chapterFiles
+          .map((f) => {
+            const pCount = pendingByFile.get(f) || 0;
+            return `
+              <a class="toc-link ${state.focusChapterFile === f ? 'active' : ''}" data-action="focus-chapter" data-chapter="${escHtml(f)}" title="${escHtml(f)}">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(f.split('/').pop() || f)}</span>
+                ${pCount > 0 ? `<span class="badge">${pCount}</span>` : ''}
+              </a>
+            `;
+          })
+          .join('')}
+      `
+          : ''
+      }
       ${
         figs.length > 0
           ? `
@@ -1208,10 +2735,16 @@ function renderToc(): string {
           : ''
       }
       <div class="toc-group">论文章节</div>
-      ${state.paper.abstractEn ? `<a class="toc-link" data-action="scroll-to" data-el="sec-abstract">Abstract / 摘要</a>` : ''}
-      ${state.paper.sections
+      ${doc.abstractEn && !doc.sections.some((s) => s.id === 'sec_abstract') ? `<a class="toc-link" data-action="scroll-to" data-el="sec-abstract">Abstract / 摘要</a>` : ''}
+      ${doc.sections
+        .filter(
+          (s) =>
+            !state.focusChapterFile ||
+            s.sourceFile === state.focusChapterFile ||
+            s.blocks.some((b) => (b.sourceSpan?.fileRelPath || s.sourceFile) === state.focusChapterFile),
+        )
         .map(
-          (s) => `<a class="toc-link ${s.level === 2 ? 'sub' : ''}" data-action="scroll-to" data-el="sec-${escHtml(s.id)}">${escHtml(s.titleEn)}</a>`,
+          (s) => `<a class="toc-link ${s.level === 2 ? 'sub' : ''}" data-action="scroll-to" data-el="sec-${escHtml(s.id)}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(s.titleEn)}</span></a>`,
         )
         .join('')}
     </aside>
@@ -1221,38 +2754,47 @@ function renderToc(): string {
 function render(): void {
   applyBodyClasses();
 
-  // Preserve active input/textarea focus if re-rendering inside notes drawer
   const activeEl = document.activeElement as HTMLElement | null;
   const activeNoteAttr = activeEl?.getAttribute('data-note-comment');
-  const selStart = (activeEl as HTMLTextAreaElement | null)?.selectionStart;
-  const selEnd = (activeEl as HTMLTextAreaElement | null)?.selectionEnd;
+  const activeTexEditorId =
+    activeEl?.id === 'texEditorRaw' || activeEl?.id === 'texEditorZh' ? activeEl.id : null;
+  const selStart = (activeEl as HTMLTextAreaElement | HTMLInputElement | null)?.selectionStart;
+  const selEnd = (activeEl as HTMLTextAreaElement | HTMLInputElement | null)?.selectionEnd;
+
+  const openProposals = countOpenProposalHunks(state.proposals);
+  const isWriteMode = state.workspaceMode === 'write';
+  const modePapers = getPapersForMode(state.workspaceMode);
 
   const topbar = `
     <header class="topbar">
       <div class="topbar-left">
-        ${state.tab === 'reader' && state.paper ? `<button class="icon-btn" data-action="toggle-toc" title="目录">☰</button>` : ''}
-        <select class="paper-select" id="paperSelect" title="切换当前论文">
+        ${state.tab === 'reader' && state.paper ? `<button class="icon-btn" data-action="toggle-toc" title="${isWriteMode ? '目录与分章列表' : '论文目录与图表'}">☰</button>` : ''}
+        <div class="seg mode-switch" title="切换工作模式：读论文与审稿 / LaTeX 论文写作">
+          <button class="${!isWriteMode ? 'active' : ''}" data-action="set-workspace-mode" data-mode="read">📖 读论文</button>
+          <button class="${isWriteMode ? 'active' : ''}" data-action="set-workspace-mode" data-mode="write">✍ 写论文</button>
+        </div>
+        <select class="paper-select" id="paperSelect" title="${isWriteMode ? '切换当前 LaTeX 写作工程' : '切换当前阅读论文'}">
           ${
-            state.library.length === 0
-              ? '<option value="">暂无已导入论文</option>'
-              : state.library
+            modePapers.length === 0
+              ? `<option value="">${isWriteMode ? '暂无 LaTeX 写作工程' : '暂无阅读 PDF 论文'}</option>`
+              : modePapers
                   .map(
-                    (p) => `<option value="${escHtml(p.paperId)}" ${p.paperId === state.activePaperId ? 'selected' : ''}>${escHtml(p.titleEn)}</option>`,
+                    (p) => `<option value="${escHtml(p.paperId)}" ${p.paperId === state.activePaperId ? 'selected' : ''}>${isWriteMode ? '📝 ' : '📄 '}${escHtml(p.titleEn)}</option>`,
                   )
                   .join('')
           }
         </select>
         <div class="seg">
-          <button class="${state.tab === 'reader' ? 'active' : ''}" data-action="set-tab" data-tab="reader">阅读</button>
-          <button class="${state.tab === 'reports' ? 'active' : ''}" data-action="set-tab" data-tab="reports">总结 (${state.reports.length})</button>
-          <button class="${state.tab === 'library' ? 'active' : ''}" data-action="set-tab" data-tab="library">书库/导入</button>
+          <button class="${state.tab === 'reader' ? 'active' : ''}" data-action="set-tab" data-tab="reader">${isWriteMode ? '写作' : '阅读'}</button>
+          <button class="${state.tab === 'reports' ? 'active' : ''}" data-action="set-tab" data-tab="reports">报告 (${state.reports.length})</button>
+          <button class="${state.tab === 'library' ? 'active' : ''}" data-action="set-tab" data-tab="library">${isWriteMode ? '项目/导入' : '书库/导入'}</button>
         </div>
       </div>
       <div class="topbar-right">
         ${
-          state.tab === 'reader'
+          state.tab === 'reader' && state.paper
             ? `
-          <div class="seg">
+          <div class="seg" title="${isWriteMode ? '语言视图（与双栏对比组合可自动展开 4 栏：[旧英|新英|旧中|新中]）' : '切换中英对照 / 纯中文 / 纯英文'}">
             <button class="${state.viewMode === 'bilingual' ? 'active' : ''}" data-action="set-view" data-view="bilingual">中英</button>
             <button class="${state.viewMode === 'zh' ? 'active' : ''}" data-action="set-view" data-view="zh">中</button>
             <button class="${state.viewMode === 'en' ? 'active' : ''}" data-action="set-view" data-view="en">英</button>
@@ -1262,15 +2804,34 @@ function render(): void {
         `
             : ''
         }
-        <button class="icon-btn" data-action="open-tags">🏷 标签</button>
+        <button class="icon-btn ${state.settingsModalOpen ? 'active' : ''}" data-action="open-settings" title="全局设置：API 与翻译、写作 Skills、术语风格、高亮标签">⚙ 设置</button>
         ${
           state.paper
-            ? `<button class="icon-btn ${state.drawerOpen ? 'active' : ''}" data-action="toggle-drawer">✎ 笔记 <span class="badge">${state.notes.length}</span></button>`
+            ? `<button class="icon-btn ${state.drawerOpen ? 'active' : ''}" data-action="toggle-drawer">
+                ${isWriteMode ? '✎ 协作' : '✎ 笔记'} <span class="badge">${state.notes.length}</span>
+                ${isWriteMode && openProposals > 0 ? `<span class="badge badge-amber" title="待审修改提案">${openProposals}改</span>` : ''}
+              </button>`
             : ''
         }
       </div>
     </header>
   `;
+
+  const subbar =
+    isWriteMode && state.tab === 'reader' && state.paper && isWritePaper(state.paper)
+      ? renderWritingSubbar({
+          paper: state.paper,
+          versions: state.versions,
+          baseRef: state.baseRef,
+          targetRef: state.targetRef,
+          diffMode: state.diffMode,
+          diffOnlyChanged: state.diffOnlyChanged,
+          diffStats: state.diffStats,
+          undoCount: state.undoCount,
+          redoCount: state.redoCount,
+          compileState: state.compileState,
+        })
+      : '';
 
   const mainHtml =
     state.tab === 'reader'
@@ -1281,6 +2842,7 @@ function render(): void {
 
   appRoot.innerHTML = `
     ${topbar}
+    ${subbar}
     <div class="shell">
       ${renderToc()}
       <main class="main-pane">${mainHtml}</main>
@@ -1288,7 +2850,10 @@ function render(): void {
     </div>
   `;
 
-  // Restore text highlights in reader DOM
+  if (state.paper && state.compileMenuOpen) {
+    compileMenu.innerHTML = renderCompileDropdownMenu(state.paper, state.compileState);
+  }
+
   applyHighlightsToDom();
   renderSelToolbar();
 
@@ -1300,6 +2865,14 @@ function render(): void {
       ta.focus();
       if (typeof selStart === 'number' && typeof selEnd === 'number') {
         ta.setSelectionRange(selStart, selEnd);
+      }
+    }
+  } else if (activeTexEditorId) {
+    const el = document.getElementById(activeTexEditorId) as HTMLTextAreaElement | HTMLInputElement | null;
+    if (el) {
+      el.focus();
+      if (typeof selStart === 'number' && typeof selEnd === 'number') {
+        el.setSelectionRange(selStart, selEnd);
       }
     }
   }
@@ -1314,45 +2887,15 @@ function renderSelToolbar(): void {
       .join('')}
     <span style="width:1px;height:14px;background:rgba(255,255,255,0.22);margin:0 2px;"></span>
     <button data-sel-action="append">＋追加到笔记</button>
+    ${state.paper?.sourceType === 'latex' ? `<button data-sel-action="revise">✨ 改写此句</button>` : ''}
     <button data-sel-action="translate">🌐 译此段</button>
   `;
-}
-
-function renderTagManagerModal(): void {
-  const colors: TagColor[] = ['red', 'green', 'amber', 'blue', 'purple', 'teal', 'pink', 'slate'];
-  tagModalBody.innerHTML = `
-    <div style="font-size:12.5px;color:var(--text-soft);margin-bottom:10px;">自定义高亮标签名称与颜色（会同步保存至本地配置，适用于阅读与审稿）。</div>
-    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
-      ${state.settings.tags
-        .map(
-          (t, idx) => `
-        <div style="display:flex;align-items:center;gap:6px;" data-tag-row="${idx}">
-          <span class="dot dot-${escHtml(t.color)}"></span>
-          <input class="followup-input" type="text" value="${escHtml(t.label)}" data-tag-edit-label="${idx}" />
-          <select class="mini-btn" data-tag-edit-color="${idx}">
-            ${colors.map((c) => `<option value="${c}" ${c === t.color ? 'selected' : ''}>${c}</option>`).join('')}
-          </select>
-          <button class="mini-btn" data-tag-del="${idx}" ${state.settings.tags.length <= 1 ? 'disabled' : ''}>删除</button>
-        </div>
-      `,
-        )
-        .join('')}
-    </div>
-    <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;gap:6px;align-items:center;">
-      <input id="newTagLabel" class="followup-input" type="text" placeholder="新增标签名（如：实验漏洞 / 复现思路）" />
-      <select id="newTagColor" class="mini-btn">
-        ${colors.map((c) => `<option value="${c}">${c}</option>`).join('')}
-      </select>
-      <button class="icon-btn primary" id="addTagSubmitBtn">+ 添加</button>
-    </div>
-  `;
-  tagModal.classList.add('open');
 }
 
 function renderSynthModal(): void {
   synthModalBody.innerHTML = `
     <div style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
-      基于当前论文的 <strong>${state.notes.length}</strong> 条高亮笔记与问答记录，由 Agent 自动整理并保存到「总结与审稿意见」标签页：
+      基于当前论文的 <strong>${state.notes.length}</strong> 条高亮笔记与问答记录，由 Agent 自动整理并保存到「报告」标签页：
     </div>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <button class="icon-btn primary" style="justify-content:center;height:38px;" data-action="synth-kind" data-kind="review">
@@ -1364,6 +2907,67 @@ function renderSynthModal(): void {
     </div>
   `;
   synthModal.classList.add('open');
+  syncModalScrollLock();
+}
+
+// =========================================================================
+// Undo / Redo Actions
+// =========================================================================
+
+async function performUndo(): Promise<void> {
+  if (!state.paper || state.undoCount === 0) return;
+  try {
+    const res = await callTool<{
+      paper?: PaperDocument;
+      paperRev?: number;
+      proposals?: ProposalBatch[];
+      proposalsRev?: number;
+      historyRev: number;
+      undoCount: number;
+      redoCount: number;
+      undoneSummary?: string;
+    }>('app_undo_edit', { paper_id: state.paper.paperId });
+    if (res.paper) state.paper = res.paper;
+    if (typeof res.paperRev === 'number') state.paperRev = res.paperRev;
+    if (res.proposals) state.proposals = res.proposals;
+    if (typeof res.proposalsRev === 'number') state.proposalsRev = res.proposalsRev;
+    state.historyRev = res.historyRev;
+    state.undoCount = res.undoCount;
+    state.redoCount = res.redoCount;
+    showToast(`已撤销：${res.undoneSummary || '上次修改'}`);
+    if (state.diffMode !== 'off') void refreshDiffOrHistoricalView();
+    else render();
+  } catch (err) {
+    showToast('撤销失败: ' + (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+async function performRedo(): Promise<void> {
+  if (!state.paper || state.redoCount === 0) return;
+  try {
+    const res = await callTool<{
+      paper?: PaperDocument;
+      paperRev?: number;
+      proposals?: ProposalBatch[];
+      proposalsRev?: number;
+      historyRev: number;
+      undoCount: number;
+      redoCount: number;
+      redoneSummary?: string;
+    }>('app_redo_edit', { paper_id: state.paper.paperId });
+    if (res.paper) state.paper = res.paper;
+    if (typeof res.paperRev === 'number') state.paperRev = res.paperRev;
+    if (res.proposals) state.proposals = res.proposals;
+    if (typeof res.proposalsRev === 'number') state.proposalsRev = res.proposalsRev;
+    state.historyRev = res.historyRev;
+    state.undoCount = res.undoCount;
+    state.redoCount = res.redoCount;
+    showToast(`已重做：${res.redoneSummary || '修改'}`);
+    if (state.diffMode !== 'off') void refreshDiffOrHistoricalView();
+    else render();
+  } catch (err) {
+    showToast('重做失败: ' + (err instanceof Error ? err.message : String(err)));
+  }
 }
 
 // =========================================================================
@@ -1373,12 +2977,18 @@ function renderSynthModal(): void {
 document.addEventListener('click', async (e) => {
   const target = e.target as HTMLElement;
 
+  // Close compile dropdown if clicking outside it and outside trigger
+  if (state.compileMenuOpen && !target.closest('#compileMenu') && !target.closest('[data-action="toggle-compile-menu"]')) {
+    closeCompileMenu();
+  }
+
   // Click highlight mark -> jump to drawer card
   const mark = target.closest<HTMLElement>('mark.hl');
   if (mark) {
     const noteId = mark.dataset.noteId;
     if (noteId) {
       state.drawerOpen = true;
+      state.drawerTab = 'notes';
       state.activeNoteId = noteId;
       state.expandedInlineIds.add(noteId);
       state.filterTag = 'all';
@@ -1396,6 +3006,24 @@ document.addEventListener('click', async (e) => {
     const selAct = selBtn.dataset.selAction;
     if (tagId) {
       await createNoteFromSelection(tagId);
+      return;
+    }
+    if (selAct === 'revise' && pendingSelectionRange && state.paper) {
+      const anchor = extractAnchorFromRange(pendingSelectionRange);
+      window.getSelection()?.removeAllRanges();
+      selToolbar.classList.remove('show');
+      pendingSelectionRange = null;
+      if (anchor) {
+        const prompt = buildRevisionProposalPrompt({
+          paper: state.paper,
+          blockId: anchor.blockId,
+          sectionId: anchor.sectionId,
+          instruction: `请重点改写并润色这段话中的选中内容：“${anchor.quote}”，保持周围上下文衔接自然。`,
+          variants: 2,
+        });
+        const ok = await sendToAgent(prompt);
+        if (ok) showToast('已发给 Agent 生成 2 份候选改写提案');
+      }
       return;
     }
     if (selAct === 'translate' && pendingSelectionRange) {
@@ -1447,7 +3075,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // Tag manager modal actions
+  // Tag manager actions (inside Settings Modal -> Tags)
   if (target.id === 'addTagSubmitBtn') {
     const labelInput = document.getElementById('newTagLabel') as HTMLInputElement;
     const colorSel = document.getElementById('newTagColor') as HTMLSelectElement;
@@ -1463,8 +3091,9 @@ document.addEventListener('click', async (e) => {
       settings: { tags: nextTags },
     });
     state.settings = res.settings;
-    renderTagManagerModal();
+    renderSettingsModal();
     render();
+    showToast(`已添加标签「${label}」`);
     return;
   }
   const delTagBtn = target.closest<HTMLElement>('[data-tag-del]');
@@ -1476,8 +3105,9 @@ document.addEventListener('click', async (e) => {
       settings: { tags: nextTags },
     });
     state.settings = res.settings;
-    renderTagManagerModal();
+    renderSettingsModal();
     render();
+    showToast('已删除标签');
     return;
   }
 
@@ -1486,6 +3116,9 @@ document.addEventListener('click', async (e) => {
   const action = actEl.dataset.action;
 
   switch (action) {
+    case 'close-generic-modal':
+      closeGenericModal();
+      break;
     case 'toggle-toc':
       if (window.innerWidth <= 900) document.body.classList.toggle('toc-mobile-open');
       else {
@@ -1497,8 +3130,73 @@ document.addEventListener('click', async (e) => {
       state.drawerOpen = !state.drawerOpen;
       applyBodyClasses();
       break;
+    case 'set-drawer-tab':
+      state.drawerTab = (actEl.dataset.drawerTab as DrawerTab) || 'notes';
+      render();
+      break;
+    case 'set-workspace-mode': {
+      const nextMode = (actEl.dataset.mode as WorkspaceMode) || 'read';
+      if (nextMode === state.workspaceMode) break;
+      state.workspaceMode = nextMode;
+      closeCompileMenu();
+      clearTexEditorState();
+      if (nextMode === 'read') state.drawerTab = 'notes';
+
+      const modePapers = getPapersForMode(nextMode);
+      const preferredId = nextMode === 'write' ? state.lastWritePaperId : state.lastReadPaperId;
+      const targetId =
+        (preferredId && modePapers.some((p) => p.paperId === preferredId) ? preferredId : null) ||
+        modePapers[0]?.paperId ||
+        null;
+
+      if (targetId) {
+        await openPaper(targetId, true);
+      } else {
+        activePaperSessionGen++;
+        state.activePaperId = null;
+        state.paper = null;
+        state.notes = [];
+        state.reports = [];
+        state.proposals = [];
+        state.reviews = { runs: [], items: [], paperReviewJobs: [] };
+        state.versions = [];
+        state.isGitRepo = false;
+        state.diffMode = 'off';
+        state.targetRef = 'working';
+        state.baseRef = '';
+        state.historicalTargetDoc = null;
+        state.diffPairs = [];
+        state.diffStats = null;
+        state.compileState = null;
+        state.focusChapterFile = null;
+        state.tab = 'library';
+        render();
+      }
+      break;
+    }
+    case 'open-external-url': {
+      e.preventDefault();
+      const url = actEl.dataset.url || (actEl as HTMLAnchorElement).href;
+      if (!url) break;
+      try {
+        await app.openLink({ url });
+      } catch {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      break;
+    }
+    case 'copy-review-item': {
+      const iid = actEl.dataset.itemId!;
+      const it = state.reviews.items.find((x) => x.id === iid);
+      if (it) {
+        await copyText(`### [${it.category.toUpperCase()}] ${it.title}\n\n${it.content}`);
+        showToast('已复制此条审稿意见');
+      }
+      break;
+    }
     case 'set-tab':
       state.tab = (actEl.dataset.tab as ActiveTab) || 'reader';
+      closeCompileMenu();
       render();
       if (state.tab === 'reader') void preloadVisibleFigures();
       break;
@@ -1518,10 +3216,1260 @@ document.addEventListener('click', async (e) => {
       applyBodyClasses();
       void callTool('app_save_settings', { settings: { fontSizePx: state.fontSizePx } }).catch(() => {});
       break;
+    case 'focus-chapter':
+      state.focusChapterFile = actEl.dataset.chapter || null;
+      render();
+      break;
     case 'scroll-to': {
       const elId = actEl.dataset.el;
       if (elId) document.getElementById(elId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       document.body.classList.remove('toc-mobile-open');
+      break;
+    }
+
+    // ---- Version & Diff Actions ----
+    case 'set-diff-mode':
+      clearTexEditorState();
+      state.diffMode = (actEl.dataset.diffMode as DiffMode) || 'off';
+      await refreshDiffOrHistoricalView();
+      break;
+    case 'toggle-diff-only':
+      state.diffOnlyChanged = !state.diffOnlyChanged;
+      render();
+      break;
+    case 'back-to-working':
+      clearTexEditorState();
+      state.targetRef = 'working';
+      state.historicalTargetDoc = null;
+      state.diffMode = 'off';
+      render();
+      break;
+    case 'open-create-version':
+      openCreateVersionModal();
+      break;
+    case 'submit-create-version': {
+      if (!state.paper) break;
+      const tagInp = document.getElementById('verTagInput') as HTMLInputElement | null;
+      const msgInp = document.getElementById('verMsgInput') as HTMLInputElement | null;
+      const tagName = tagInp?.value.trim() || '';
+      if (!tagName) {
+        showToast('请输入版本号名称');
+        return;
+      }
+      try {
+        const res = await callTool<{
+          mode: 'git' | 'snapshot';
+          version: VersionRef;
+          committedFiles: string[];
+          versions: VersionRef[];
+          isGitRepo: boolean;
+        }>('app_create_version', {
+          paper_id: state.paper.paperId,
+          tag_name: tagName,
+          message: msgInp?.value.trim() || undefined,
+        });
+        state.versions = res.versions || [];
+        state.isGitRepo = Boolean(res.isGitRepo);
+        state.baseRef = res.version.id;
+        closeGenericModal();
+        showToast(
+          res.mode === 'git'
+            ? `已创建 Git 版号「${tagName}」${res.committedFiles?.length ? `（已提交 ${res.committedFiles.length} 个 .tex/.bib）` : '（工作区干净，直接打标签）'} 并缓存译文`
+            : `已保存本地版本快照「${tagName}」`,
+        );
+        render();
+      } catch (err) {
+        showToast('存版号失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'export-revised-tex': {
+      if (!state.paper || !state.baseRef) break;
+      try {
+        const res = await callTool<{ exportDir: string; mainTexPath: string; filesWritten: string[]; changedFiles: string[] }>('app_export_revised_latex', {
+          paper_id: state.paper.paperId,
+          base_ref: state.baseRef,
+          target_ref: state.targetRef || 'working',
+        });
+        openGenericModal(
+          '⬇ 已导出标色修订版 .tex',
+          `
+            <div class="notice-banner notice-ok">已生成带新增标蓝（<code>\\pradd</code>）与删除标红线（<code>\\prdel</code>）的独立修订目录，不覆盖原文件：</div>
+            <div class="form-row">
+              <label>输出目录</label>
+              <div style="display:flex;gap:6px;">
+                <input class="followup-input" readonly value="${escHtml(res.exportDir)}" />
+                <button class="mini-btn" data-action="copy-text" data-text="${escHtml(res.exportDir)}">📋 复制路径</button>
+              </div>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">
+              共写入 ${res.filesWritten.length} 个文件（其中 ${res.changedFiles.length} 个有变更）：<code>${escHtml(res.changedFiles.join(', ') || res.filesWritten.join(', '))}</code>
+            </div>
+          `,
+          540,
+        );
+      } catch (err) {
+        showToast('导出修订版 .tex 失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+
+    // ---- LaTeX Compile Actions ----
+    case 'run-compile': {
+      if (!state.paper) break;
+      closeCompileMenu();
+      try {
+        const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
+          paper_id: state.paper.paperId,
+        });
+        state.compileState = res.compileState;
+        state.pendingActivityUntil = Date.now() + 120_000;
+        render();
+        showToast(`开始编译 (${COMPILE_RECIPE_LABELS[res.compileState.recipe]})...`);
+      } catch (err) {
+        showToast('启动编译失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'toggle-compile-menu': {
+      if (!state.paper) break;
+      state.compileMenuOpen = !state.compileMenuOpen;
+      if (state.compileMenuOpen) {
+        compileMenu.innerHTML = renderCompileDropdownMenu(state.paper, state.compileState);
+        const rect = actEl.getBoundingClientRect();
+        compileMenu.style.top = `${rect.bottom + 4}px`;
+        compileMenu.style.left = `${Math.max(10, Math.min(window.innerWidth - 295, rect.right - 280))}px`;
+        compileMenu.classList.add('open');
+      } else {
+        compileMenu.classList.remove('open');
+      }
+      break;
+    }
+    case 'pick-compile-recipe': {
+      if (!state.paper) break;
+      const recipe = actEl.dataset.recipe as CompileRecipeId;
+      closeCompileMenu();
+      if (recipe === 'custom') {
+        openCustomCompileModal();
+        break;
+      }
+      try {
+        const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
+          paper_id: state.paper.paperId,
+          recipe,
+        });
+        state.compileState = res.compileState;
+        if (state.paper.latex) {
+          state.paper.latex.compile = { ...(state.paper.latex.compile || { recipe }), recipe };
+        }
+        state.pendingActivityUntil = Date.now() + 120_000;
+        render();
+        showToast(`已切换配方并开始编译：${COMPILE_RECIPE_LABELS[recipe]}`);
+      } catch (err) {
+        showToast('编译启动失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-custom-compile':
+      closeCompileMenu();
+      openCustomCompileModal();
+      break;
+    case 'submit-custom-compile': {
+      if (!state.paper) break;
+      const inp = document.getElementById('customCompileCmd') as HTMLInputElement | null;
+      const cmd = inp?.value.trim() || '';
+      if (!cmd) {
+        showToast('请输入编译命令');
+        return;
+      }
+      closeGenericModal();
+      try {
+        const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
+          paper_id: state.paper.paperId,
+          recipe: 'custom',
+          custom_command: cmd,
+        });
+        state.compileState = res.compileState;
+        if (state.paper.latex) {
+          state.paper.latex.compile = { ...(state.paper.latex.compile || { recipe: 'custom' }), recipe: 'custom', customCommand: cmd };
+        }
+        state.pendingActivityUntil = Date.now() + 120_000;
+        render();
+        showToast('已保存自定义命令并开始编译...');
+      } catch (err) {
+        showToast('自定义编译失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'cancel-compile': {
+      if (!state.paper) break;
+      closeCompileMenu();
+      try {
+        await callTool('app_cancel_compile', { paper_id: state.paper.paperId });
+        const st = await callTool<{ compileState: CompileJobState | null }>('app_get_compile_status', {
+          paper_id: state.paper.paperId,
+        });
+        state.compileState = st.compileState;
+        render();
+        showToast('已终止 LaTeX 编译进程');
+      } catch (err) {
+        showToast('终止失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'clean-aux': {
+      if (!state.paper) break;
+      closeCompileMenu();
+      try {
+        const res = await callTool<{ removed: string[] }>('app_clean_aux', { paper_id: state.paper.paperId });
+        showToast(`已清理 ${(res.removed || []).length} 个 LaTeX 辅助文件`);
+      } catch (err) {
+        showToast('清理失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-compiled-pdf': {
+      if (!state.paper) break;
+      closeCompileMenu();
+      try {
+        const res = await callTool<{ opened: boolean; pdfPath: string }>('app_open_compiled_pdf', {
+          paper_id: state.paper.paperId,
+        });
+        if (!res.opened) showToast('未找到已编译 PDF，请先点击编译');
+        else showToast('已在系统默认 PDF 阅读器中打开');
+      } catch (err) {
+        showToast('打开 PDF 失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-compile-log':
+      openCompileLogModal();
+      break;
+    case 'reload-latex': {
+      if (!state.paper) break;
+      closeCompileMenu();
+      try {
+        const res = await callTool<{ paper: PaperDocument; paperRev: number }>('app_reload_latex', {
+          paper_id: state.paper.paperId,
+        });
+        state.paper = res.paper;
+        state.paperRev = res.paperRev;
+        render();
+        void preloadVisibleFigures();
+        showToast('已重新从磁盘解析 .tex 工程');
+      } catch (err) {
+        showToast('重载失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+
+    // ---- Undo / Redo & Inline .tex Edit ----
+    case 'undo-edit':
+      await performUndo();
+      break;
+    case 'redo-edit':
+      await performRedo();
+      break;
+    case 'toggle-edit-tex': {
+      if (!state.paper || state.historicalTargetDoc) break;
+      const bid = actEl.dataset.blockId!;
+      if (state.editingTexBlockId === bid) {
+        clearTexEditorState();
+      } else {
+        let targetBlk: ContentBlock | null = null;
+        for (const s of state.paper.sections) {
+          const found = s.blocks.find((b) => b.id === bid);
+          if (found) {
+            targetBlk = found;
+            break;
+          }
+        }
+        if (!targetBlk) break;
+        state.editingTexBlockId = bid;
+        state.editingTexOriginalRaw = targetBlk.rawTex ?? targetBlk.en;
+        state.editingTexDraftRaw = state.editingTexOriginalRaw;
+        state.editingTexOriginalZh =
+          targetBlk.type === 'figure' ? targetBlk.captionZh || '' : targetBlk.zh || '';
+        state.editingTexDraftZh = state.editingTexOriginalZh;
+      }
+      render();
+      break;
+    }
+    case 'cancel-edit-tex':
+      clearTexEditorState();
+      render();
+      break;
+    case 'save-edit-tex': {
+      if (!state.paper || state.historicalTargetDoc) break;
+      const bid = actEl.dataset.blockId!;
+      const rawTa = document.getElementById('texEditorRaw') as HTMLTextAreaElement | null;
+      const zhInp = document.getElementById('texEditorZh') as HTMLInputElement | null;
+      if (!rawTa) break;
+      state.editingTexDraftRaw = rawTa.value;
+      state.editingTexDraftZh = zhInp?.value || '';
+      const trimmedZh = state.editingTexDraftZh.trim();
+      const zhChanged = trimmedZh !== state.editingTexOriginalZh.trim();
+      state.savingTexBlock = true;
+      render();
+      try {
+        const res = await callTool<{
+          paper: PaperDocument;
+          paperRev: number;
+          historyRev: number;
+          undoCount: number;
+          redoCount: number;
+        }>('app_edit_block_tex', {
+          paper_id: state.paper.paperId,
+          block_id: bid,
+          new_raw_tex: state.editingTexDraftRaw,
+          expected_before_raw_tex: state.editingTexOriginalRaw,
+          new_zh: zhChanged && trimmedZh ? trimmedZh : undefined,
+        });
+        state.paper = res.paper;
+        state.paperRev = res.paperRev;
+        state.historyRev = res.historyRev;
+        state.undoCount = res.undoCount;
+        state.redoCount = res.redoCount;
+        clearTexEditorState();
+        showToast('已原子写回 .tex 文件（可随时 Ctrl+Z 撤销）');
+      } catch (err) {
+        showToast('写回失败: ' + (err instanceof Error ? err.message : String(err)));
+      } finally {
+        state.savingTexBlock = false;
+        render();
+      }
+      break;
+    }
+
+    // ---- Proposals Actions ----
+    case 'select-proposal-variant': {
+      if (!state.paper) break;
+      const res = await callTool<{ proposals: ProposalBatch[]; proposalsRev: number }>('app_select_proposal_variant', {
+        paper_id: state.paper.paperId,
+        batch_id: actEl.dataset.batchId!,
+        variant_id: actEl.dataset.variantId!,
+      });
+      state.proposals = res.proposals || [];
+      state.proposalsRev = res.proposalsRev;
+      render();
+      break;
+    }
+    case 'toggle-proposal-raw': {
+      const key = `raw:${actEl.dataset.hunkId!}`;
+      if (state.expandedProposalIds.has(key)) state.expandedProposalIds.delete(key);
+      else state.expandedProposalIds.add(key);
+      render();
+      break;
+    }
+    case 'accept-proposal-hunk': {
+      if (!state.paper) break;
+      try {
+        const res = await callTool<{
+          paper: PaperDocument;
+          paperRev: number;
+          proposals: ProposalBatch[];
+          proposalsRev: number;
+          historyRev: number;
+          undoCount: number;
+          redoCount: number;
+        }>('app_accept_proposal_hunk', {
+          paper_id: state.paper.paperId,
+          batch_id: actEl.dataset.batchId!,
+          variant_id: actEl.dataset.variantId!,
+          hunk_id: actEl.dataset.hunkId!,
+        });
+        state.paper = res.paper;
+        state.paperRev = res.paperRev;
+        state.proposals = res.proposals || [];
+        state.proposalsRev = res.proposalsRev;
+        state.historyRev = res.historyRev;
+        state.undoCount = res.undoCount;
+        state.redoCount = res.redoCount;
+        showToast('✓ 已接受并写回（译文已同步，Ctrl+Z 可撤销）');
+        render();
+      } catch (err) {
+        showToast('接受失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'accept-proposal-batch': {
+      if (!state.paper) break;
+      try {
+        const res = await callTool<{
+          paper: PaperDocument;
+          paperRev: number;
+          proposals: ProposalBatch[];
+          proposalsRev: number;
+          historyRev: number;
+          undoCount: number;
+          redoCount: number;
+        }>('app_accept_proposal_batch', {
+          paper_id: state.paper.paperId,
+          batch_id: actEl.dataset.batchId!,
+        });
+        state.paper = res.paper;
+        state.paperRev = res.paperRev;
+        state.proposals = res.proposals || [];
+        state.proposalsRev = res.proposalsRev;
+        state.historyRev = res.historyRev;
+        state.undoCount = res.undoCount;
+        state.redoCount = res.redoCount;
+        showToast('✓ 已原子写回该批次全部提案（1 步 Ctrl+Z 可整体撤销）');
+        render();
+      } catch (err) {
+        showToast('批量接受失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'dismiss-proposal-hunk': {
+      if (!state.paper) break;
+      const res = await callTool<{ proposals: ProposalBatch[]; proposalsRev: number }>('app_dismiss_proposal_hunk', {
+        paper_id: state.paper.paperId,
+        batch_id: actEl.dataset.batchId!,
+        variant_id: actEl.dataset.variantId!,
+        hunk_id: actEl.dataset.hunkId!,
+      });
+      state.proposals = res.proposals || [];
+      state.proposalsRev = res.proposalsRev;
+      render();
+      break;
+    }
+    case 'dismiss-proposal-batch': {
+      if (!state.paper) break;
+      const res = await callTool<{ proposals: ProposalBatch[]; proposalsRev: number }>('app_dismiss_proposal_batch', {
+        paper_id: state.paper.paperId,
+        batch_id: actEl.dataset.batchId!,
+      });
+      state.proposals = res.proposals || [];
+      state.proposalsRev = res.proposalsRev;
+      render();
+      break;
+    }
+    case 'jump-proposal-hunk': {
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('.proposal-card[data-proposal-hunk]'));
+      if (cards.length === 0) break;
+      const dir = actEl.dataset.dir === 'prev' ? -1 : 1;
+      state.activeProposalCycleIdx = (state.activeProposalCycleIdx + dir + cards.length) % cards.length;
+      const el = cards[state.activeProposalCycleIdx];
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.style.boxShadow = '0 0 0 3px var(--accent)';
+      window.setTimeout(() => (el.style.boxShadow = ''), 1200);
+      break;
+    }
+    case 'iterate-proposal': {
+      if (!state.paper) break;
+      const batchId = actEl.dataset.batchId!;
+      const hunkId = actEl.dataset.hunkId!;
+      const variants = Number(actEl.dataset.variants || '1');
+      const inp = document.querySelector<HTMLInputElement>(`input[data-proposal-iterate="${CSS.escape(hunkId)}"]`);
+      const feedback = inp?.value.trim() || (variants > 1 ? '请重新生成风格差异更明显的候选方案' : '请按学术顶会标准进一步优化');
+      const batch = state.proposals.find((b) => b.id === batchId);
+      const activeVar = batch?.variants.find((v) => v.id === batch.activeVariantId) || batch?.variants[0];
+      const hunk = activeVar?.hunks.find((h) => h.id === hunkId);
+      if (inp) inp.value = '';
+      const prompt = buildRevisionProposalPrompt({
+        paper: state.paper,
+        blockId: hunk?.blockId,
+        sectionId: hunk?.sectionId,
+        existingBatchId: batchId,
+        existingHunkId: hunkId,
+        instruction: `基于当前保留的提案（原提议：“${(hunk?.proposedEn || '').slice(0, 140)}...”），请继续修改：${feedback}`,
+        variants,
+      });
+      const ok = await sendToAgent(prompt);
+      if (ok) showToast(`已发给 Agent 继续调整（请求 ${variants} 份候选）`);
+      break;
+    }
+    case 'quick-revise-block': {
+      if (!state.paper) break;
+      const bid = actEl.dataset.blockId!;
+      const sid = actEl.dataset.secId || '';
+      openGenericModal(
+        `✨ 请 Agent 修改段落 (${bid})`,
+        `
+          ${renderBoundAgentSkillsHint(state.paper)}
+          <div class="form-row">
+            <label>修改要求（留空则默认按顶会标准学术润色）</label>
+            <textarea id="quickReviseText" class="note-textarea" style="min-height:90px;" placeholder="例如：把这段逻辑压缩 20%，增强与 Method 章节的过渡衔接..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>生成候选方案数</label>
+            <select id="quickReviseVariants" class="ver-select">
+              <option value="1">1 份推荐方案</option>
+              <option value="2" selected>2 份对比候选（方案 A / B）</option>
+              <option value="3">3 份对比候选（方案 A / B / C）</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-quick-revise" data-block-id="${escHtml(bid)}" data-sec-id="${escHtml(sid)}">发送给 Agent</button>
+          </div>
+        `,
+        480,
+      );
+      break;
+    }
+    case 'quick-revise-section': {
+      if (!state.paper) break;
+      const sid = actEl.dataset.secId!;
+      const label = actEl.dataset.label || sid;
+      openGenericModal(
+        `✨ 请 Agent 修改章节「${label}」`,
+        `
+          ${renderBoundAgentSkillsHint(state.paper)}
+          <div class="form-row">
+            <label>本节修改目标</label>
+            <textarea id="quickReviseText" class="note-textarea" style="min-height:90px;" placeholder="例如：检查本节所有段落的论证严谨度，消除重复句式并提交逐段修改提案..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>生成候选方案数</label>
+            <select id="quickReviseVariants" class="ver-select">
+              <option value="1" selected>1 份推荐方案</option>
+              <option value="2">2 份对比候选</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-quick-revise" data-sec-id="${escHtml(sid)}">发送给 Agent</button>
+          </div>
+        `,
+        480,
+      );
+      break;
+    }
+    case 'quick-revise-chapter': {
+      if (!state.paper) break;
+      const ch = actEl.dataset.chapter!;
+      openGenericModal(
+        `✨ 请 Agent 修改整章文件 (${ch})`,
+        `
+          ${renderBoundAgentSkillsHint(state.paper)}
+          <div class="form-row">
+            <label>整章修改目标</label>
+            <textarea id="quickReviseText" class="note-textarea" style="min-height:90px;" placeholder="例如：全面润色本章并统一符号表述，若影响其他章节请一并给出关联 ripple 提案..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>生成候选方案数</label>
+            <select id="quickReviseVariants" class="ver-select">
+              <option value="1" selected>1 份推荐方案</option>
+              <option value="2">2 份对比候选</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-quick-revise" data-chapter="${escHtml(ch)}">发送给 Agent</button>
+          </div>
+        `,
+        480,
+      );
+      break;
+    }
+    case 'submit-quick-revise': {
+      if (!state.paper) break;
+      const ta = document.getElementById('quickReviseText') as HTMLTextAreaElement | null;
+      const varSel = document.getElementById('quickReviseVariants') as HTMLSelectElement | null;
+      const prompt = buildRevisionProposalPrompt({
+        paper: state.paper,
+        blockId: actEl.dataset.blockId || undefined,
+        sectionId: actEl.dataset.secId || undefined,
+        chapterFile: actEl.dataset.chapter || undefined,
+        instruction: ta?.value.trim() || '请按顶会学术标准润色并提交内联修改提案',
+        variants: Number(varSel?.value || '1'),
+      });
+      closeGenericModal();
+      const ok = await sendToAgent(prompt);
+      if (ok) showToast('已发给 Agent，提案生成后将在对应段落内联显示');
+      break;
+    }
+    case 'revise-from-note':
+      await askAgentReviseFromNote(actEl.dataset.noteId!, Number(actEl.dataset.variants || '1'));
+      break;
+
+    // ---- Deadlines & Glossary ----
+    case 'open-deadlines':
+      openDeadlinesModal();
+      break;
+    case 'submit-deadlines': {
+      if (!state.paper) break;
+      const venue = (document.getElementById('dlVenueInput') as HTMLInputElement | null)?.value.trim() || undefined;
+      const absRaw = (document.getElementById('dlAbsInput') as HTMLInputElement | null)?.value.trim() || '';
+      const absMode = ((document.getElementById('dlAbsMode') as HTMLSelectElement | null)?.value || 'aoe') as 'aoe' | 'beijing';
+      const fullRaw = (document.getElementById('dlFullInput') as HTMLInputElement | null)?.value.trim() || '';
+      const fullMode = ((document.getElementById('dlFullMode') as HTMLSelectElement | null)?.value || 'aoe') as 'aoe' | 'beijing';
+
+      const deadlines: DeadlineConfig = { venueName: venue };
+      if (absRaw) {
+        const iso = parseDeadlineInputToUtcIso(absRaw, absMode);
+        if (!iso) {
+          showToast('摘要截止时间格式无法解析，请使用 YYYY-MM-DD 或 YYYY-MM-DD HH:mm');
+          return;
+        }
+        deadlines.abstractDeadline = { label: 'Abstract', rawInput: absRaw, inputMode: absMode, isoUtc: iso };
+      }
+      if (fullRaw) {
+        const iso = parseDeadlineInputToUtcIso(fullRaw, fullMode);
+        if (!iso) {
+          showToast('全文截止时间格式无法解析，请使用 YYYY-MM-DD 或 YYYY-MM-DD HH:mm');
+          return;
+        }
+        deadlines.fullPaperDeadline = { label: 'Full Paper', rawInput: fullRaw, inputMode: fullMode, isoUtc: iso };
+      }
+
+      const res = await callTool<{ paper: PaperDocument; paperRev: number }>('app_save_deadlines', {
+        paper_id: state.paper.paperId,
+        deadlines,
+      });
+      state.paper = res.paper;
+      state.paperRev = res.paperRev;
+      closeGenericModal();
+      render();
+      showToast('已保存投稿倒计时');
+      break;
+    }
+    case 'open-settings':
+      if (state.settingsModalOpen) {
+        closeSettingsModal();
+      } else {
+        await openSettingsModal(state.settingsSection);
+      }
+      break;
+    case 'close-settings':
+      closeSettingsModal();
+      break;
+    case 'set-settings-section': {
+      const nextSec = (actEl.dataset.section as SettingsSection) || 'api';
+      await openSettingsModal(nextSec);
+      break;
+    }
+    case 'open-glossary':
+      await openSettingsModal('glossary');
+      break;
+    case 'submit-global-glossary': {
+      const termsRaw = (document.getElementById('globalGlossaryTermsTa') as HTMLTextAreaElement | null)?.value || '';
+      const rulesRaw = (document.getElementById('globalGlossaryRulesTa') as HTMLTextAreaElement | null)?.value || '';
+      const globalGlossary = parseGlossaryTextInput(termsRaw, rulesRaw);
+      try {
+        const res = await callTool<{ settings: ReaderSettings }>('app_save_settings', {
+          settings: { globalGlossary },
+        });
+        state.settings = res.settings;
+        renderSettingsModal();
+        showToast('✅ 已保存全局通用术语与写作风格（所有论文自动生效）');
+      } catch (err) {
+        showToast('保存全局术语失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'submit-glossary': {
+      if (!state.paper) break;
+      const termsRaw = (document.getElementById('glossaryTermsTa') as HTMLTextAreaElement | null)?.value || '';
+      const rulesRaw = (document.getElementById('glossaryRulesTa') as HTMLTextAreaElement | null)?.value || '';
+      const glossary = parseGlossaryTextInput(termsRaw, rulesRaw);
+      const res = await callTool<{ paper: PaperDocument; paperRev: number }>('app_save_glossary', {
+        paper_id: state.paper.paperId,
+        glossary,
+      });
+      state.paper = res.paper;
+      state.paperRev = res.paperRev;
+      renderSettingsModal();
+      showToast('✅ 已保存当前论文专属补充术语');
+      break;
+    }
+    case 'open-skills':
+      await openSettingsModal('skills');
+      break;
+    case 'rescan-skills':
+      try {
+        await loadLocalSkillsForSettings(true);
+        renderSettingsModal();
+        showToast(`🔄 已重新扫描本地 Skills（共发现 ${state.installedSkills.length} 个）`);
+      } catch (err) {
+        showToast('扫描本地 Skills 失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    case 'set-skill-filter':
+      skillModalFilter = actEl.dataset.filter === 'checked' ? 'checked' : 'all';
+      refreshSkillPickerListDom();
+      break;
+    case 'clear-skill-search': {
+      skillModalSearch = '';
+      skillModalFilter = 'all';
+      const inp = document.getElementById('skillSearchInput') as HTMLInputElement | null;
+      if (inp) inp.value = '';
+      refreshSkillPickerListDom();
+      break;
+    }
+    case 'clear-skill-draft':
+      skillModalAgentKeys.clear();
+      skillModalExternalKeys.clear();
+      refreshSkillPickerListDom();
+      break;
+    case 'submit-skill-bindings': {
+      const toRefs = (keys: Set<string>): BoundSkillRef[] => {
+        const out: BoundSkillRef[] = [];
+        for (const k of keys) {
+          const ref = skillModalRefByKey.get(k);
+          if (ref) out.push({ name: ref.name, skillMdPath: ref.skillMdPath });
+        }
+        return out;
+      };
+      const bindings: SkillBindingsConfig = {
+        agentSkills: toRefs(skillModalAgentKeys),
+        externalSkills: toRefs(skillModalExternalKeys),
+      };
+      try {
+        const res = await callTool<{
+          settings: ReaderSettings;
+          bindings: SkillBindingsConfig;
+          paper?: PaperDocument;
+          paperRev?: number;
+        }>('app_save_skill_bindings', {
+          paper_id: state.paper?.paperId,
+          skill_bindings: bindings,
+        });
+        if (res.settings) state.settings = res.settings;
+        if (res.paper) state.paper = res.paper;
+        if (typeof res.paperRev === 'number') state.paperRev = res.paperRev;
+        renderSettingsModal();
+        showToast(
+          `✅ 已保存全局写作 Skills 绑定（主 Agent ${bindings.agentSkills.length} 个 · 外部模型 ${bindings.externalSkills.length} 个）`,
+        );
+      } catch (err) {
+        showToast('保存 Skills 绑定失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+
+    // ---- Stage 2: External LLM Profiles, Peer Review, PaperReview.ai, Handoff, Rebuttal & Lint ----
+    case 'open-api-settings':
+      await openSettingsModal('api');
+      break;
+    case 'save-engine-settings': {
+      const engine = ((document.getElementById('cfgTransEngine') as HTMLSelectElement | null)?.value ||
+        'agent_flash') as TranslationEngineMode;
+      const reviewProfileId = (document.getElementById('cfgReviewProfile') as HTMLSelectElement | null)?.value || null;
+      const translationProfileId =
+        (document.getElementById('cfgTransProfile') as HTMLSelectElement | null)?.value || null;
+      try {
+        const res = await callTool<{ settings: ReaderSettings }>('app_save_settings', {
+          settings: {
+            translationEngine: engine,
+            reviewProfileId,
+            translationProfileId,
+          },
+        });
+        state.settings = res.settings;
+        renderSettingsModal();
+        showToast('已保存审稿与翻译分工配置');
+      } catch (err) {
+        showToast('保存失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'submit-llm-profile': {
+      const id = (document.getElementById('profId') as HTMLInputElement | null)?.value.trim() || undefined;
+      const name = (document.getElementById('profName') as HTMLInputElement | null)?.value.trim() || '';
+      const protocol = (document.getElementById('profProtocol') as HTMLSelectElement | null)?.value || 'openai_chat';
+      const base_url = (document.getElementById('profBaseUrl') as HTMLInputElement | null)?.value.trim() || '';
+      const api_key = (document.getElementById('profApiKey') as HTMLInputElement | null)?.value.trim() || undefined;
+      const model = (document.getElementById('profModel') as HTMLInputElement | null)?.value.trim() || '';
+      const reasoning_effort = (document.getElementById('profReasoning') as HTMLSelectElement | null)?.value || 'default';
+      const proxy_mode = (document.getElementById('profProxyMode') as HTMLSelectElement | null)?.value || 'system';
+      const proxy_url = (document.getElementById('profProxyUrl') as HTMLInputElement | null)?.value.trim() || undefined;
+
+      if (!name || !base_url || !model) {
+        showToast('请填写 Profile 名称、Base URL 与模型名称');
+        return;
+      }
+      try {
+        const res = await callTool<{
+          profiles: LlmProfilePublic[];
+          codeReviewerSynced: boolean;
+          codeReviewerConfigPath: string | null;
+        }>('app_save_llm_profile', {
+          profile: { id, name, protocol, base_url, api_key, model, reasoning_effort, proxy_mode, proxy_url },
+        });
+        state.llmProfiles = res.profiles || [];
+        state.codeReviewerSynced = Boolean(res.codeReviewerSynced);
+        state.codeReviewerConfigPath = res.codeReviewerConfigPath || null;
+        state.editingLlmProfileId = null;
+        renderSettingsModal();
+        showToast(`已保存 Profile「${name}」`);
+      } catch (err) {
+        showToast('保存 Profile 失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'edit-llm-profile': {
+      const pid = actEl.dataset.profileId!;
+      state.editingLlmProfileId = pid;
+      renderSettingsModal();
+      break;
+    }
+    case 'delete-llm-profile': {
+      const pid = actEl.dataset.profileId!;
+      try {
+        const res = await callTool<{
+          profiles: LlmProfilePublic[];
+          codeReviewerSynced: boolean;
+          codeReviewerConfigPath: string | null;
+        }>('app_delete_llm_profile', { profile_id: pid });
+        state.llmProfiles = res.profiles || [];
+        state.codeReviewerSynced = Boolean(res.codeReviewerSynced);
+        if (state.editingLlmProfileId === pid) state.editingLlmProfileId = null;
+        renderSettingsModal();
+        showToast('已删除独立 Profile');
+      } catch (err) {
+        showToast('删除失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'test-llm-profile': {
+      const pid = actEl.dataset.profileId!;
+      showToast('🔌 正在测试 API 连通性...');
+      try {
+        const res = await callTool<{ ok: boolean; latencyMs: number; message: string }>('app_test_llm_profile', {
+          profile_id: pid,
+        });
+        showToast(res.ok ? `✅ 连通成功 (${res.latencyMs}ms): ${res.message}` : `❌ 连通失败: ${res.message}`);
+      } catch (err) {
+        showToast('测连通失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-review-launcher': {
+      if (!state.paper) break;
+      try {
+        await loadLlmProfilesAndTemplates();
+        openGenericModal(
+          '⚖ 发起外部模型模拟审稿',
+          renderExternalReviewLauncherModalBody({
+            paper: state.paper,
+            settings: state.settings,
+            profiles: state.llmProfiles,
+            venues: state.venues,
+            templates: state.reviewTemplates,
+            defaultProfileId: state.settings.reviewProfileId,
+            focusChapterFile: state.focusChapterFile,
+          }),
+          600,
+        );
+      } catch (err) {
+        showToast('打开审稿配置失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'save-review-template': {
+      if (!state.paper) break;
+      const name = (document.getElementById('tplNameInp') as HTMLInputElement | null)?.value.trim() || '';
+      const style = (document.getElementById('tplStyleInp') as HTMLInputElement | null)?.value.trim() || 'Custom';
+      const systemPrompt = (document.getElementById('tplPromptTa') as HTMLTextAreaElement | null)?.value.trim() || '';
+      const venue = (document.getElementById('revVenueSel') as HTMLSelectElement | null)?.value || 'Custom Venue';
+      if (!name || !systemPrompt) {
+        showToast('请填写自定义模板名称和提示词');
+        return;
+      }
+      try {
+        const res = await callTool<{ settings: ReaderSettings; templates: ReviewTemplate[] }>('app_save_review_template', {
+          action: 'save',
+          template: { name, venue, style, systemPrompt },
+        });
+        state.settings = res.settings;
+        state.reviewTemplates = res.templates || [];
+        openGenericModal(
+          '⚖ 发起外部模型模拟审稿',
+          renderExternalReviewLauncherModalBody({
+            paper: state.paper,
+            settings: state.settings,
+            profiles: state.llmProfiles,
+            venues: state.venues,
+            templates: state.reviewTemplates,
+            defaultProfileId: state.settings.reviewProfileId,
+            focusChapterFile: state.focusChapterFile,
+          }),
+          600,
+        );
+        showToast(`✅ 已保存自定义审稿模板「${name}」`);
+      } catch (err) {
+        showToast('保存模板失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'delete-review-template': {
+      if (!state.paper) break;
+      const tid = actEl.dataset.templateId!;
+      try {
+        const res = await callTool<{ settings: ReaderSettings; templates: ReviewTemplate[] }>('app_save_review_template', {
+          action: 'delete',
+          template_id: tid,
+        });
+        state.settings = res.settings;
+        state.reviewTemplates = res.templates || [];
+        openGenericModal(
+          '⚖ 发起外部模型模拟审稿',
+          renderExternalReviewLauncherModalBody({
+            paper: state.paper,
+            settings: state.settings,
+            profiles: state.llmProfiles,
+            venues: state.venues,
+            templates: state.reviewTemplates,
+            defaultProfileId: state.settings.reviewProfileId,
+            focusChapterFile: state.focusChapterFile,
+          }),
+          600,
+        );
+        showToast('已删除自定义模板');
+      } catch (err) {
+        showToast('删除模板失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'submit-external-review': {
+      if (!state.paper) break;
+      const profileId = (document.getElementById('revProfileSel') as HTMLSelectElement | null)?.value || undefined;
+      const venueSel = (document.getElementById('revVenueSel') as HTMLSelectElement | null)?.value || 'WWW (The Web Conference)';
+      const customVenue = (document.getElementById('revCustomVenue') as HTMLInputElement | null)?.value.trim() || '';
+      const venue = customVenue || venueSel;
+      const templateId = (document.getElementById('revTemplateSel') as HTMLSelectElement | null)?.value || undefined;
+      const scope = ((document.getElementById('revScopeSel') as HTMLSelectElement | null)?.value || 'whole_paper') as
+        | 'whole_paper'
+        | 'chapter'
+        | 'section';
+      const targetVal = (document.getElementById('revTargetSel') as HTMLSelectElement | null)?.value || '';
+      const extraInstructions = (document.getElementById('revExtraInstr') as HTMLTextAreaElement | null)?.value.trim() || undefined;
+      const includeProposals = Boolean((document.getElementById('revIncludeProposals') as HTMLInputElement | null)?.checked);
+
+      let chapterFile: string | undefined;
+      let sectionId: string | undefined;
+      if (scope === 'chapter') {
+        chapterFile = targetVal.startsWith('ch:') ? targetVal.slice(3) : state.paper.latex?.chapterFiles?.[0];
+      } else if (scope === 'section') {
+        sectionId = targetVal.startsWith('sec:') ? targetVal.slice(4) : state.paper.sections[0]?.id;
+      }
+
+      try {
+        const res = await callTool<{
+          run: ReviewRunRecord;
+          reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+          reviewsRev: number;
+        }>('app_run_external_review', {
+          paper_id: state.paper.paperId,
+          profile_id: profileId,
+          venue,
+          template_id: templateId,
+          scope,
+          chapter_file: chapterFile,
+          section_id: sectionId,
+          extra_instructions: extraInstructions,
+          include_proposals: includeProposals,
+        });
+        state.reviews = res.reviews;
+        state.reviewsRev = res.reviewsRev;
+        state.drawerOpen = true;
+        state.drawerTab = 'reviews';
+        state.pendingActivityUntil = Date.now() + 180_000;
+        closeGenericModal();
+        render();
+        showToast(`🚀 已启动外部模型审稿（${venue}），结果将自动写入右侧审稿面板`);
+      } catch (err) {
+        showToast('启动外部审稿失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-paperreview-modal': {
+      if (!state.paper) break;
+      openGenericModal(
+        '🌐 PaperReview.ai 自动轮询导入',
+        `
+          <div class="notice-banner notice-info" style="margin-bottom:10px;font-size:12px;">
+            免费在线审稿服务 <a href="https://paperreview.ai" data-action="open-external-url" data-url="https://paperreview.ai" style="color:var(--accent);font-weight:600;">paperreview.ai</a> 生成审稿需要数分钟。上传 PDF 后复制页面给你的 <strong>Access Token 或结果链接</strong> 贴入下方，插件会在后台自动低频轮询并在重启后继续，完成后自动解析为可折叠审稿卡片！
+          </div>
+          <div class="form-row">
+            <label>PaperReview.ai Token 或结果 URL</label>
+            <input id="prTokenInput" class="followup-input" placeholder="例如：abc123xyz 或 https://paperreview.ai/review/abc123xyz" />
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-paperreview-token">开始后台轮询</button>
+          </div>
+        `,
+        520,
+      );
+      break;
+    }
+    case 'submit-paperreview-token': {
+      if (!state.paper) break;
+      const raw = (document.getElementById('prTokenInput') as HTMLInputElement | null)?.value.trim() || '';
+      if (!raw) {
+        showToast('请输入 Token 或链接');
+        return;
+      }
+      try {
+        const res = await callTool<{
+          reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+          reviewsRev: number;
+        }>('app_add_paperreview_token', {
+          paper_id: state.paper.paperId,
+          token_or_url: raw,
+        });
+        state.reviews = res.reviews;
+        state.reviewsRev = res.reviewsRev;
+        state.drawerOpen = true;
+        state.drawerTab = 'reviews';
+        state.pendingActivityUntil = Date.now() + 180_000;
+        closeGenericModal();
+        render();
+        showToast('🌐 已开始后台轮询 PaperReview.ai（每 30 秒自动检查）');
+      } catch (err) {
+        showToast('添加轮询任务失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'check-paperreview-now': {
+      if (!state.paper) break;
+      const jobId = actEl.dataset.jobId!;
+      try {
+        const res = await callTool<{
+          job: PaperReviewAiJob | null;
+          reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+          reviewsRev: number;
+        }>('app_check_paperreview_now', {
+          paper_id: state.paper.paperId,
+          job_id: jobId,
+        });
+        state.reviews = res.reviews;
+        state.reviewsRev = res.reviewsRev;
+        render();
+        if (res.job?.status === 'done') showToast('✅ PaperReview.ai 审稿结果已拉取完成！');
+        else if (res.job?.status === 'failed') showToast(`⚠ 拉取失败：${res.job.error || '请改用粘贴审稿导入'}`);
+        else showToast('⏳ PaperReview.ai 仍在审稿中，稍后自动重试');
+      } catch (err) {
+        showToast('检查失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'open-paste-review-modal': {
+      if (!state.paper) break;
+      openGenericModal(
+        '📋 粘贴外部审稿意见导入（OpenReview / EasyChair / HotCRP / 导师批注）',
+        `
+          <div class="form-row">
+            <label>来源标题</label>
+            <input id="pasteRevTitle" class="followup-input" value="Reviewer #1 (OpenReview)" />
+          </div>
+          <div class="form-row">
+            <label>会议 / 来源（可选）</label>
+            <input id="pasteRevVenue" class="followup-input" placeholder="如：WWW 2026 / 导师意见" />
+          </div>
+          <div class="form-row">
+            <label>审稿意见原文（自动按 Summary / Strengths / Weaknesses / Questions 拆分为可折叠追踪卡片）</label>
+            <textarea id="pasteRevBody" class="note-textarea" style="min-height:190px;" placeholder="直接粘贴整段审稿文本或 Markdown..."></textarea>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-paste-review">解析并导入</button>
+          </div>
+        `,
+        580,
+      );
+      break;
+    }
+    case 'submit-paste-review': {
+      if (!state.paper) break;
+      const title = (document.getElementById('pasteRevTitle') as HTMLInputElement | null)?.value.trim() || '外部审稿意见';
+      const venue = (document.getElementById('pasteRevVenue') as HTMLInputElement | null)?.value.trim() || undefined;
+      const rawText = (document.getElementById('pasteRevBody') as HTMLTextAreaElement | null)?.value.trim() || '';
+      if (!rawText) {
+        showToast('请粘贴审稿意见文本');
+        return;
+      }
+      try {
+        const res = await callTool<{
+          reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+          reviewsRev: number;
+        }>('app_import_pasted_review', {
+          paper_id: state.paper.paperId,
+          title,
+          venue,
+          raw_text: rawText,
+        });
+        state.reviews = res.reviews;
+        state.reviewsRev = res.reviewsRev;
+        state.drawerOpen = true;
+        state.drawerTab = 'reviews';
+        closeGenericModal();
+        render();
+        showToast(`✅ 已导入并拆分为结构化审稿卡片`);
+      } catch (err) {
+        showToast('导入审稿意见失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'toggle-review-card': {
+      const id = actEl.dataset.itemId!;
+      if (state.collapsedReviewIds.has(id)) state.collapsedReviewIds.delete(id);
+      else state.collapsedReviewIds.add(id);
+      render();
+      break;
+    }
+    case 'toggle-all-review-cards': {
+      const ids = state.reviews.items.map((i) => i.id);
+      const anyExpanded = ids.some((id) => !state.collapsedReviewIds.has(id));
+      if (anyExpanded) ids.forEach((id) => state.collapsedReviewIds.add(id));
+      else ids.forEach((id) => state.collapsedReviewIds.delete(id));
+      render();
+      break;
+    }
+    case 'set-review-filter': {
+      state.reviewFilter = (actEl.dataset.filter as UiState['reviewFilter']) || 'all';
+      render();
+      break;
+    }
+    case 'delete-review-run': {
+      if (!state.paper) break;
+      const runId = actEl.dataset.runId!;
+      const res = await callTool<{
+        reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+        reviewsRev: number;
+      }>('app_delete_review_run', {
+        paper_id: state.paper.paperId,
+        run_id: runId,
+      });
+      state.reviews = res.reviews;
+      state.reviewsRev = res.reviewsRev;
+      render();
+      showToast('已删除该次审稿记录');
+      break;
+    }
+    case 'open-handoff-review': {
+      if (!state.paper) break;
+      const item = state.reviews.items.find((i) => i.id === actEl.dataset.itemId);
+      if (!item) break;
+      openGenericModal(
+        '💡 附思路转交主对话 Agent 修改',
+        `
+          ${renderBoundAgentSkillsHint(state.paper)}
+          <div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--surface-subtle);margin-bottom:10px;font-size:12.3px;max-height:150px;overflow-y:auto;">
+            <div style="font-weight:700;margin-bottom:4px;">[${escHtml(item.sourceLabel)}] ${escHtml(item.title)}</div>
+            <div>${escHtml(item.content)}</div>
+          </div>
+          <div class="form-row">
+            <label>我的修改思路 / 侧重点（强烈建议补充你的想法，再交给主对话生成精准提案）</label>
+            <textarea id="handoffIdeaTa" class="note-textarea" style="min-height:95px;" placeholder="例如：这里我们其实在附录表 2 里已经做过消融，请在正文中补一句交叉引用并补充解释为什么不需要额外训练成本；不要删掉原来的复杂度公式..."></textarea>
+          </div>
+          <div class="form-row">
+            <label>生成候选修改提案份数</label>
+            <select id="handoffVariantsSel" class="ver-select">
+              <option value="1">1 份推荐提案</option>
+              <option value="2" selected>2 份对比候选（方案 A / B）</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button class="icon-btn" data-action="close-generic-modal">取消</button>
+            <button class="icon-btn primary" data-action="submit-handoff-review" data-item-id="${escHtml(item.id)}">🤖 发给主对话生成修改提案</button>
+          </div>
+        `,
+        580,
+      );
+      break;
+    }
+    case 'submit-handoff-review': {
+      if (!state.paper) break;
+      const item = state.reviews.items.find((i) => i.id === actEl.dataset.itemId);
+      if (!item) break;
+      const idea = (document.getElementById('handoffIdeaTa') as HTMLTextAreaElement | null)?.value.trim() || '';
+      const variants = Number((document.getElementById('handoffVariantsSel') as HTMLSelectElement | null)?.value || '2');
+      const reqSkillsAttr = getBoundAgentSkillTagAttr(state.paper);
+      const skillsBlock = formatBoundAgentSkillsPromptBlock(state.paper);
+
+      const tagParts = [
+        `[paper-reader-revise-from-review: paper_id=${state.paper.paperId} review_item_id=${item.id}`,
+      ];
+      if (item.blockId) tagParts.push(`block_id=${item.blockId}`);
+      if (item.sectionId) tagParts.push(`section_id=${item.sectionId}`);
+      if (reqSkillsAttr) tagParts.push(reqSkillsAttr);
+      tagParts.push(`variants=${variants}]`);
+
+      const lines = [
+        tagParts.join(' '),
+        `论文：${state.paper.titleEn}`,
+        skillsBlock,
+        `【审稿人批评/建议】（${item.sourceLabel} · ${item.category}${item.severity ? ` · ${item.severity}` : ''}）`,
+        `标题：${item.title}`,
+        `内容：${item.content}`,
+        idea ? `【我的修改思路】\n${idea}` : '【我的修改思路】请结合论文上下文提出严谨且最小侵入的修改方案。',
+        formatGlossaryPromptBlock(state.paper),
+        '',
+        `请先按需调用 get_paper_context(paper_id="${state.paper.paperId}", ...) 读取相关原始 LaTeX，再调用 propose_revisions(paper_id="${state.paper.paperId}", review_item_id="${item.id}", ...) 提交 ${variants} 份内联修改提案（含完整 proposed_tex 与同步 proposed_zh，跨段影响请附带 role="ripple"）。`,
+      ].filter(Boolean);
+
+      closeGenericModal();
+      const ok = await sendToAgent(lines.join('\n'));
+      if (ok) showToast('🤖 已附带你的修改思路发给主对话 Agent，提案将自动关联此审稿意见');
+      break;
+    }
+    case 'generate-rebuttal': {
+      if (!state.paper) break;
+      try {
+        const res = await callTool<{ reports: ReportRecord[]; notesRev: number }>('app_generate_rebuttal', {
+          paper_id: state.paper.paperId,
+        });
+        state.reports = res.reports || [];
+        state.notesRev = res.notesRev;
+        state.tab = 'reports';
+        render();
+        showToast('📝 已一键生成 Rebuttal 草稿并保存到「报告」页');
+      } catch (err) {
+        showToast('生成 Rebuttal 失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'generate-changelog': {
+      if (!state.paper || !state.baseRef) {
+        showToast('请先在顶部选择一个对比基线版本');
+        break;
+      }
+      try {
+        const res = await callTool<{ reports: ReportRecord[]; notesRev: number }>('app_generate_changelog', {
+          paper_id: state.paper.paperId,
+          base_ref: state.baseRef,
+          target_ref: state.targetRef || 'working',
+        });
+        state.reports = res.reports || [];
+        state.notesRev = res.notesRev;
+        state.tab = 'reports';
+        render();
+        showToast('📜 已生成版本修订日志并保存到「报告」页');
+      } catch (err) {
+        showToast('生成修订日志失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'run-lint': {
+      if (!state.paper) break;
+      state.runningLint = true;
+      render();
+      try {
+        const res = await callTool<{ issues: LintIssue[]; count: number }>('app_run_lint', {
+          paper_id: state.paper.paperId,
+        });
+        state.lintIssues = res.issues || [];
+        showToast(
+          res.count === 0 ? '✅ LaTeX 静态体检通过，未发现明显硬伤！' : `🩺 扫描完成：发现 ${res.count} 条需关注项`,
+        );
+      } catch (err) {
+        showToast('体检扫描失败: ' + (err instanceof Error ? err.message : String(err)));
+      } finally {
+        state.runningLint = false;
+        render();
+      }
+      break;
+    }
+
+    // ---- Existing Reader / Notes / Reports / Library Actions ----
+    case 'copy-text': {
+      await copyText(actEl.dataset.text || '');
+      showToast('已复制到剪贴板');
       break;
     }
     case 'zoom-fig': {
@@ -1531,6 +4479,7 @@ document.addEventListener('click', async (e) => {
         lightboxImg.src = src;
         lightboxCap.textContent = actEl.dataset.cap || '';
         lightboxModal.classList.add('open');
+        syncModalScrollLock();
       }
       break;
     }
@@ -1561,17 +4510,15 @@ document.addEventListener('click', async (e) => {
         n.messages.filter((m) => m.role === 'assistant').map((m) => m.id),
       );
       const anyExpanded = ids.some((id) => !state.collapsedMsgIds.has(id));
-      if (anyExpanded) {
-        ids.forEach((id) => state.collapsedMsgIds.add(id));
-      } else {
-        ids.forEach((id) => state.collapsedMsgIds.delete(id));
-      }
+      if (anyExpanded) ids.forEach((id) => state.collapsedMsgIds.add(id));
+      else ids.forEach((id) => state.collapsedMsgIds.delete(id));
       render();
       break;
     }
     case 'focus-drawer-note': {
       const noteId = actEl.dataset.noteId!;
       state.drawerOpen = true;
+      state.drawerTab = 'notes';
       state.activeNoteId = noteId;
       render();
       focusNoteTextarea(noteId);
@@ -1679,7 +4626,7 @@ document.addEventListener('click', async (e) => {
       await requestSynthesisReport((actEl.dataset.kind as 'review' | 'reading_notes') || 'review');
       break;
     case 'open-tags':
-      renderTagManagerModal();
+      await openSettingsModal('tags');
       break;
     case 'copy-all-md': {
       if (!state.paper) break;
@@ -1693,6 +4640,9 @@ document.addEventListener('click', async (e) => {
     }
     case 'refresh-poll':
       await pollOnce(true);
+      if (state.workspaceMode === 'write' && isWritePaper(state.paper)) {
+        await loadVersionsForActivePaper();
+      }
       showToast('已同步最新数据');
       break;
     case 'open-paper':
@@ -1712,13 +4662,56 @@ document.addEventListener('click', async (e) => {
       const res = await callTool<{ library: PaperSummary[] }>('app_delete_paper', { paper_id: pid });
       state.library = res.library || [];
       if (state.activePaperId === pid) {
-        state.activePaperId = state.library[0]?.paperId || null;
+        activePaperSessionGen++;
+        clearTexEditorState();
+        const remaining = getPapersForMode(state.workspaceMode);
+        const nextId = remaining[0]?.paperId || null;
+        state.activePaperId = nextId;
         state.paper = null;
         state.notes = [];
         state.reports = [];
-        if (state.activePaperId) await openPaper(state.activePaperId, false);
+        state.proposals = [];
+        state.reviews = { runs: [], items: [], paperReviewJobs: [] };
+        state.versions = [];
+        state.compileState = null;
+        if (nextId) {
+          await openPaper(nextId, false);
+        } else {
+          state.tab = 'library';
+        }
       }
       render();
+      break;
+    }
+    case 'import-latex': {
+      const dirInp = document.getElementById('importLatexDir') as HTMLInputElement | null;
+      const mainInp = document.getElementById('importLatexMain') as HTMLInputElement | null;
+      const titleInp = document.getElementById('importLatexTitle') as HTMLInputElement | null;
+      const projectDir = dirInp?.value.trim() || '';
+      if (!projectDir) {
+        showToast('请先输入本地 LaTeX 工程目录路径');
+        return;
+      }
+      state.importingLatex = true;
+      render();
+      try {
+        const res = await callTool<{ paper: PaperDocument; chapterFiles: string[]; library: PaperSummary[] }>(
+          'app_import_latex_project',
+          {
+            project_dir: projectDir,
+            main_tex: mainInp?.value.trim() || undefined,
+            title_en: titleInp?.value.trim() || undefined,
+          },
+        );
+        state.library = res.library || [];
+        await openPaper(res.paper.paperId, true);
+        showToast(`已导入 LaTeX 工程（共 ${res.chapterFiles.length} 个 .tex 文件）`);
+      } catch (err) {
+        showToast('导入 LaTeX 工程失败: ' + (err instanceof Error ? err.message : String(err)));
+      } finally {
+        state.importingLatex = false;
+        render();
+      }
       break;
     }
     case 'import-fast': {
@@ -1838,6 +4831,21 @@ document.addEventListener('change', async (e) => {
     if (pid) await openPaper(pid, true);
     return;
   }
+  if (target.id === 'baseVersionSelect') {
+    clearTexEditorState();
+    state.baseRef = (target as HTMLSelectElement).value;
+    if (state.baseRef && state.diffMode === 'off') {
+      state.diffMode = 'inline';
+    }
+    await refreshDiffOrHistoricalView();
+    return;
+  }
+  if (target.id === 'targetVersionSelect') {
+    clearTexEditorState();
+    state.targetRef = (target as HTMLSelectElement).value || 'working';
+    await refreshDiffOrHistoricalView();
+    return;
+  }
   if (target.id === 'bgAskToggle') {
     state.backgroundAsk = (target as HTMLInputElement).checked;
     void callTool('app_save_settings', { settings: { defaultBackgroundAsk: state.backgroundAsk } }).catch(() => {});
@@ -1861,7 +4869,41 @@ document.addEventListener('change', async (e) => {
       settings: { tags: nextTags },
     });
     state.settings = res.settings;
+    renderSettingsModal();
     render();
+    return;
+  }
+
+  const skillChk = target.getAttribute('data-skill-chk');
+  if (skillChk) {
+    const key = target.getAttribute('data-skill-key') || '';
+    const checked = (target as HTMLInputElement).checked;
+    if (key) {
+      if (skillChk === 'agent') {
+        if (checked) skillModalAgentKeys.add(key);
+        else skillModalAgentKeys.delete(key);
+      } else if (skillChk === 'external') {
+        if (checked) skillModalExternalKeys.add(key);
+        else skillModalExternalKeys.delete(key);
+      }
+      if (skillModalFilter === 'checked' && !skillModalAgentKeys.has(key) && !skillModalExternalKeys.has(key)) {
+        refreshSkillPickerListDom();
+      } else {
+        const row = target.closest<HTMLElement>('.skill-picker-row');
+        if (row) {
+          row.classList.toggle('is-bound', skillModalAgentKeys.has(key) || skillModalExternalKeys.has(key));
+        }
+        const summaryEl = document.getElementById('skillModalSummary');
+        if (summaryEl) {
+          summaryEl.innerHTML = `主 Agent 已选 <strong>${skillModalAgentKeys.size}</strong> · 外部模型已选 <strong>${skillModalExternalKeys.size}</strong>`;
+        }
+        const chkBtn = document.getElementById('skillFilterCheckedBtn');
+        if (chkBtn) {
+          const allBound = new Set<string>([...skillModalAgentKeys, ...skillModalExternalKeys]).size;
+          chkBtn.textContent = `仅看已选 (${allBound})`;
+        }
+      }
+    }
     return;
   }
 
@@ -1875,11 +4917,45 @@ document.addEventListener('change', async (e) => {
       render();
       await saveNoteImmediate(note);
     }
+    return;
+  }
+  if (action === 'change-review-disposition' && state.paper) {
+    const itemId = target.getAttribute('data-item-id')!;
+    const disposition = (target as HTMLSelectElement).value as ReviewDisposition;
+    try {
+      const res = await callTool<{
+        reviews: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+        reviewsRev: number;
+      }>('app_update_review_disposition', {
+        paper_id: state.paper.paperId,
+        item_id: itemId,
+        disposition,
+      });
+      state.reviews = res.reviews;
+      state.reviewsRev = res.reviewsRev;
+      render();
+      showToast('已更新审稿条目处理状态');
+    } catch (err) {
+      showToast('更新状态失败: ' + (err instanceof Error ? err.message : String(err)));
+    }
   }
 });
 
 document.addEventListener('input', (e) => {
   const target = e.target as HTMLElement;
+  if (target.id === 'skillSearchInput') {
+    skillModalSearch = (target as HTMLInputElement).value;
+    refreshSkillPickerListDom();
+    return;
+  }
+  if (target.id === 'texEditorRaw') {
+    state.editingTexDraftRaw = (target as HTMLTextAreaElement).value;
+    return;
+  }
+  if (target.id === 'texEditorZh') {
+    state.editingTexDraftZh = (target as HTMLInputElement).value;
+    return;
+  }
   const noteId = target.getAttribute('data-note-comment');
   if (noteId) {
     const note = state.notes.find((n) => n.id === noteId);
@@ -1893,7 +4969,9 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('mouseup', (e) => {
   const target = e.target as HTMLElement;
-  if (target.closest('#selToolbar, #appendPicker, .notes-drawer, .topbar, .modal-backdrop')) return;
+  if (target.closest('#selToolbar, #appendPicker, #compileMenu, .notes-drawer, .topbar, .subbar, .modal-backdrop, .tex-editor-box, .proposal-card')) {
+    return;
+  }
   window.setTimeout(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) {
@@ -1920,8 +4998,8 @@ document.addEventListener('mouseup', (e) => {
     }
     pendingSelectionRange = range.cloneRange();
     const rect = range.getBoundingClientRect();
-    const top = Math.max(56, rect.top - 42);
-    const left = Math.min(window.innerWidth - 360, Math.max(10, rect.left + rect.width / 2 - 160));
+    const top = Math.max(96, rect.top - 42);
+    const left = Math.min(window.innerWidth - 380, Math.max(10, rect.left + rect.width / 2 - 170));
     selToolbar.style.top = `${top}px`;
     selToolbar.style.left = `${left}px`;
     selToolbar.classList.add('show');
@@ -1937,19 +5015,55 @@ document.addEventListener('mousedown', (e) => {
 });
 
 document.getElementById('closeAppendPicker')?.addEventListener('click', () => appendPicker.classList.remove('show'));
-document.getElementById('closeTagModal')?.addEventListener('click', () => tagModal.classList.remove('open'));
-document.getElementById('closeSynthModal')?.addEventListener('click', () => synthModal.classList.remove('open'));
-lightboxModal.addEventListener('click', () => lightboxModal.classList.remove('open'));
+document.getElementById('closeGenericModal')?.addEventListener('click', () => closeGenericModal());
+document.getElementById('closeSettingsModal')?.addEventListener('click', () => closeSettingsModal());
+let settingsBackdropMouseDown = false;
+settingsModal.addEventListener('mousedown', (e) => {
+  settingsBackdropMouseDown = e.target === settingsModal;
+});
+settingsModal.addEventListener('click', (e) => {
+  if (settingsBackdropMouseDown && e.target === settingsModal) closeSettingsModal();
+  settingsBackdropMouseDown = false;
+});
+document.getElementById('closeSynthModal')?.addEventListener('click', () => closeSynthModal());
+lightboxModal.addEventListener('click', () => closeLightboxModal());
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     selToolbar.classList.remove('show');
     appendPicker.classList.remove('show');
-    tagModal.classList.remove('open');
-    synthModal.classList.remove('open');
-    lightboxModal.classList.remove('open');
+    closeCompileMenu();
+    closeGenericModal();
+    closeSettingsModal();
+    closeSynthModal();
+    closeLightboxModal();
     if (state.appendTargetNoteId) {
       state.appendTargetNoteId = null;
       render();
+    }
+    return;
+  }
+
+  // Global persistent Undo / Redo for LaTeX write-backs (never hijack text inputs!)
+  const active = document.activeElement as HTMLElement | null;
+  const inEditable =
+    active &&
+    (active.tagName === 'INPUT' ||
+      active.tagName === 'TEXTAREA' ||
+      active.tagName === 'SELECT' ||
+      active.isContentEditable);
+  if (!inEditable && state.paper?.sourceType === 'latex' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === 'z' && !e.shiftKey) {
+      if (state.undoCount > 0) {
+        e.preventDefault();
+        void performUndo();
+      }
+    } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+      if (state.redoCount > 0) {
+        e.preventDefault();
+        void performRedo();
+      }
     }
   }
 });
@@ -1980,29 +5094,48 @@ function downloadText(filename: string, text: string): void {
 }
 
 // =========================================================================
-// Live Polling for Agent Write-Backs (replies, translations, reports)
+// Live Polling for Agent Write-Backs, Proposals, File Watcher & Compilation
 // =========================================================================
 
 async function pollOnce(force = false): Promise<void> {
   if (!state.activePaperId) return;
   if (!force && document.hidden) return;
-  // Skip polling while user has unsaved debounced comment edits
   if (!force && saveTimers.size > 0) return;
+
+  const reqPaperId = state.activePaperId;
+  const reqGen = activePaperSessionGen;
 
   try {
     const res = await callTool<{
       paperChanged: boolean;
       notesChanged: boolean;
+      proposalsChanged: boolean;
+      historyChanged: boolean;
+      reviewsChanged: boolean;
       paperRev: number;
       notesRev: number;
+      proposalsRev: number;
+      historyRev: number;
+      reviewsRev: number;
       paper?: PaperDocument;
       notes?: NoteRecord[];
       reports?: ReportRecord[];
+      proposals?: ProposalBatch[];
+      editHistory?: { undoCount: number; redoCount: number; recentUndo: UndoSummaryItem[] };
+      reviews?: { runs: ReviewRunRecord[]; items: ReviewItem[]; paperReviewJobs: PaperReviewAiJob[] };
+      compileState?: CompileJobState | null;
     }>('app_poll_updates', {
-      paper_id: state.activePaperId,
+      paper_id: reqPaperId,
       known_paper_rev: state.paperRev,
       known_notes_rev: state.notesRev,
+      known_proposals_rev: state.proposalsRev,
+      known_history_rev: state.historyRev,
+      known_reviews_rev: state.reviewsRev,
     });
+
+    if (state.activePaperId !== reqPaperId || activePaperSessionGen !== reqGen) {
+      return;
+    }
 
     let changed = false;
     if (res.paperChanged && res.paper) {
@@ -2016,8 +5149,56 @@ async function pollOnce(force = false): Promise<void> {
       state.notesRev = res.notesRev;
       changed = true;
     }
+    if (res.proposalsChanged && res.proposals) {
+      state.proposals = res.proposals;
+      state.proposalsRev = res.proposalsRev;
+      changed = true;
+    }
+    if (res.historyChanged && res.editHistory) {
+      state.undoCount = res.editHistory.undoCount;
+      state.redoCount = res.editHistory.redoCount;
+      state.recentUndo = res.editHistory.recentUndo || [];
+      state.historyRev = res.historyRev;
+      changed = true;
+    }
+    if (res.reviewsChanged && res.reviews) {
+      const prevRunningIds = new Set(state.reviews.runs.filter((r) => r.status === 'running').map((r) => r.id));
+      state.reviews = res.reviews;
+      state.reviewsRev = res.reviewsRev;
+      changed = true;
+      for (const r of res.reviews.runs) {
+        if (prevRunningIds.has(r.id) && r.status === 'done') {
+          showToast(`✅ 外部审稿完成：${r.title}${r.overallScore ? ` (${r.overallScore})` : ''}`);
+        } else if (prevRunningIds.has(r.id) && r.status === 'failed') {
+          showToast(`❌ 外部审稿失败：${r.error || r.title}`);
+        }
+      }
+    }
+
+    const prevCompile = state.compileState;
+    const nextCompile = res.compileState || null;
+    if (
+      (prevCompile?.running !== nextCompile?.running) ||
+      (prevCompile?.currentStep !== nextCompile?.currentStep) ||
+      (prevCompile?.finishedAt !== nextCompile?.finishedAt)
+    ) {
+      state.compileState = nextCompile;
+      changed = true;
+      if (prevCompile?.running && nextCompile && !nextCompile.running) {
+        if (nextCompile.ok) {
+          showToast(`✅ LaTeX 编译完成${nextCompile.pageCount ? `（共 ${nextCompile.pageCount} 页）` : ''}`);
+        } else if (!nextCompile.currentStep.includes('终止')) {
+          showToast(`❌ LaTeX 编译出错（点击「⚠ 错误」查看日志）`);
+        }
+      }
+    }
+
     if (changed) {
-      render();
+      if (res.paperChanged && state.diffMode !== 'off' && (state.baseRef === 'working' || state.targetRef === 'working')) {
+        void refreshDiffOrHistoricalView();
+      } else {
+        render();
+      }
       if (res.paperChanged) void preloadVisibleFigures();
     }
   } catch {
@@ -2027,13 +5208,27 @@ async function pollOnce(force = false): Promise<void> {
 
 window.setInterval(() => {
   const hasPending =
-    state.notes.some((n) => n.status === 'pending_agent') || Date.now() < state.pendingActivityUntil;
+    Boolean(state.compileState?.running) ||
+    state.notes.some((n) => n.status === 'pending_agent') ||
+    state.reviews.runs.some((r) => r.status === 'running') ||
+    state.reviews.paperReviewJobs.some((j) => j.status === 'polling') ||
+    Date.now() < state.pendingActivityUntil;
   if (hasPending) void pollOnce(false);
-}, 1500);
+}, 1300);
 
 window.setInterval(() => {
   void pollOnce(false);
 }, 6000);
+
+// Refresh countdown pill once per minute when idle
+window.setInterval(() => {
+  if (state.tab === 'reader' && state.paper?.deadlines && !state.editingTexBlockId && saveTimers.size === 0) {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA')) {
+      render();
+    }
+  }
+}, 60_000);
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void pollOnce(true);
