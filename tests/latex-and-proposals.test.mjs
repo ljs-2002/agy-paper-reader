@@ -177,6 +177,23 @@ test('Multi-file LaTeX import, Git-first versioning, diff + zh-cache, revised .t
   try {
     createSampleLatexProject(projDir, true);
 
+    // On Windows, exercise 8.3 short paths (e.g., C:\Users\RUNNER~1\... on GitHub Actions) end-to-end
+    let importProjDir = projDir;
+    if (process.platform === 'win32') {
+      try {
+        const shortOut = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${projDir}") do @echo %~sI`], {
+          encoding: 'utf8',
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        }).trim();
+        if (shortOut && fs.existsSync(shortOut)) {
+          importProjDir = shortOut;
+        }
+      } catch {
+        // fallback to projDir
+      }
+    }
+
     // Session 1: Import LaTeX project, verify structure & figure loading
     const s1 = await runMcpSessionSequential(dataDir, [
       ...initSteps(),
@@ -186,7 +203,7 @@ test('Multi-file LaTeX import, Git-first versioning, diff + zh-cache, revised .t
         method: 'tools/call',
         params: {
           name: 'app_import_latex_project',
-          arguments: { project_dir: projDir },
+          arguments: { project_dir: importProjDir },
         },
       },
     ]);
@@ -362,6 +379,10 @@ test('Multi-file LaTeX import, Git-first versioning, diff + zh-cache, revised .t
     assert.equal(updatedIntroBlk.zhStale, false);
 
     // Verify Diff pairs contain both English diff tokens AND old/new Chinese translations!
+    assert.ok(
+      !s3.get(4).result.isError,
+      `app_compare_versions failed: ${JSON.stringify(s3.get(4).result.content)}`,
+    );
     const diffRes = s3.get(4).result.structuredContent;
     assert.equal(diffRes.stats.modified, 2);
     const modPair = diffRes.pairs.find((p) => p.status === 'modified' && p.newBlock?.id === introPara2.id);

@@ -70,8 +70,23 @@ export function hashNormalizedText(text: string): string {
   return crypto.createHash('sha1').update(normalized, 'utf8').digest('hex').slice(0, 16);
 }
 
+export function canonicalizePath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent !== resolved) {
+      return path.join(canonicalizePath(parent), path.basename(resolved));
+    }
+    return resolved;
+  }
+}
+
 export function isPathInsideDir(rootDir: string, targetPath: string): boolean {
-  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  const rel = path.relative(canonicalizePath(rootDir), canonicalizePath(targetPath));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 

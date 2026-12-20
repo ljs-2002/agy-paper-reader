@@ -7,7 +7,7 @@ import {
   buildHighlightedLatexDiff,
   diffDocuments,
 } from '../shared/diff.js';
-import { PaperReaderStore, isPathInsideDir, sanitizeId } from '../shared/store.js';
+import { PaperReaderStore, canonicalizePath, isPathInsideDir, sanitizeId } from '../shared/store.js';
 import {
   DiffBlockPair,
   LocalSnapshotRecord,
@@ -33,11 +33,16 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
 
 export async function getGitRoot(dir: string): Promise<string | null> {
   try {
-    const out = await runGit(dir, ['rev-parse', '--show-toplevel']);
-    return out.trim() ? path.resolve(out.trim()) : null;
+    const out = await runGit(canonicalizePath(dir), ['rev-parse', '--show-toplevel']);
+    return out.trim() ? canonicalizePath(out.trim()) : null;
   } catch {
     return null;
   }
+}
+
+function getProjectSubdirPosix(gitRoot: string, projectDir: string): string {
+  const rel = path.relative(canonicalizePath(gitRoot), canonicalizePath(projectDir)).replace(/\\/g, '/');
+  return rel === '.' ? '' : rel;
 }
 
 export async function isGitRepository(dir: string): Promise<boolean> {
@@ -145,13 +150,13 @@ export class VersionManager {
 
         // 2. Recent git commits (filtering to paper subdirectory if inside larger repo)
         try {
-          const subRel = path.relative(gitRoot, paper.latex.projectDir).replace(/\\/g, '/');
+          const subRel = getProjectSubdirPosix(gitRoot, paper.latex.projectDir);
           const logArgs = [
             'log',
             '-n',
             '35',
             '--format=%H%x09%h%x09%cI%x09%s',
-            ...(subRel && subRel !== '.' ? ['--', subRel] : []),
+            ...(subRel ? ['--', subRel] : []),
           ];
           const logRaw = await runGit(gitRoot, logArgs);
           for (const line of logRaw.split(/\r?\n/)) {
@@ -258,13 +263,14 @@ export class VersionManager {
           throw new Error(`Git 标签 "${cleanTag}" 已存在，请换一个版本号（例如 ${cleanTag}-2）`);
         }
 
-        const projectDir = path.resolve(latexMeta.projectDir);
+        const canonGitRoot = canonicalizePath(gitRoot);
+        const projectDir = canonicalizePath(latexMeta.projectDir);
         const targetFiles = Array.from(
           new Set([...(latexMeta.chapterFiles || []), ...(latexMeta.bibFiles || [])]),
         )
-          .map((rel) => path.resolve(projectDir, rel))
-          .filter((abs) => isPathInsideDir(gitRoot, abs) && fs.existsSync(abs))
-          .map((abs) => path.relative(gitRoot, abs).replace(/\\/g, '/'));
+          .map((rel) => canonicalizePath(path.resolve(projectDir, rel)))
+          .filter((abs) => isPathInsideDir(canonGitRoot, abs) && fs.existsSync(abs))
+          .map((abs) => path.relative(canonGitRoot, abs).replace(/\\/g, '/'));
 
         const committedFiles: string[] = [];
         if (targetFiles.length > 0) {
@@ -405,15 +411,15 @@ export class VersionManager {
       const gitRef = refId.slice(4);
       const gitRoot = await getGitRoot(paper.latex.projectDir);
       if (!gitRoot) throw new Error('Not a Git repository');
-      const subRel = path.relative(gitRoot, paper.latex.projectDir).replace(/\\/g, '/');
-      const prefix = subRel && subRel !== '.' ? `${subRel}/` : '';
+      const subRel = getProjectSubdirPosix(gitRoot, paper.latex.projectDir);
+      const prefix = subRel ? `${subRel}/` : '';
 
       const treeList = await runGit(gitRoot, [
         'ls-tree',
         '-r',
         '--name-only',
         gitRef,
-        ...(subRel && subRel !== '.' ? ['--', subRel] : []),
+        ...(subRel ? ['--', subRel] : []),
       ]);
       const texOrBib = treeList
         .split(/\r?\n/)
@@ -456,8 +462,7 @@ export class VersionManager {
       const gitRef = refId.slice(4);
       const gitRoot = await getGitRoot(paper.latex.projectDir);
       if (!gitRoot) throw new Error('Project is not inside a Git repository');
-      const subRel = path.relative(gitRoot, paper.latex.projectDir).replace(/\\/g, '/');
-      const projectSubdirPosix = subRel === '.' ? '' : subRel;
+      const projectSubdirPosix = getProjectSubdirPosix(gitRoot, paper.latex.projectDir);
 
       const rawMap = await this.loadFilesAtVersion(paperId, refId);
       // Map back to git-root keys for helper

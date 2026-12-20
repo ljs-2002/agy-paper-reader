@@ -4,7 +4,7 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { PaperReaderStore, resolveDataDir, resolvePluginRoot } from '../shared/store.js';
+import { PaperReaderStore, canonicalizePath, resolveDataDir, resolvePluginRoot } from '../shared/store.js';
 import {
   ApiProtocol,
   CompileRecipeId,
@@ -229,7 +229,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     titleEn?: string;
     titleZh?: string;
   }) {
-    const resolvedDir = path.resolve(options.projectDir);
+    const resolvedDir = canonicalizePath(options.projectDir);
     if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
       throw new Error(`LaTeX project directory not found: ${resolvedDir}`);
     }
