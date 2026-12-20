@@ -6,10 +6,13 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import {
   BoundSkillRef,
+  BuiltInCompileToolId,
   COMPILE_RECIPE_LABELS,
   CompileJobState,
   CompileRecipeId,
   ContentBlock,
+  CustomCompileChain,
+  CustomCompileStep,
   DEFAULT_SETTINGS,
   DEFAULT_TAGS,
   DeadlineConfig,
@@ -1837,26 +1840,188 @@ function renderSettingsModal(): void {
   `;
 }
 
-function openCustomCompileModal(): void {
-  if (!state.paper) return;
-  const cur = state.paper.latex?.compile?.customCommand || 'latexmk -pdf -interaction=nonstopmode {main}';
-  openGenericModal(
-    '⚙ 自定义 LaTeX 编译命令',
-    `
-      <div style="font-size:12px;color:var(--text-soft);margin-bottom:10px;">
-        在项目根目录执行。可用占位符：<code>{main}</code>（主文件名）、<code>{main_noext}</code>（无后缀名）、<code>{dir}</code>（项目路径）。
+let chainEditorState: { id: string | null; name: string; steps: CustomCompileStep[] } = {
+  id: null,
+  name: '',
+  steps: [],
+};
+
+const COMPILE_TOOL_OPTIONS: Array<{ id: BuiltInCompileToolId; label: string }> = [
+  { id: 'lualatex', label: 'lualatex' },
+  { id: 'pdflatex', label: 'pdflatex' },
+  { id: 'xelatex', label: 'xelatex' },
+  { id: 'bibtex', label: 'bibtex' },
+  { id: 'biber', label: 'biber' },
+  { id: 'latexmk', label: 'latexmk' },
+  { id: 'shell', label: '自定义命令' },
+];
+
+const CHAIN_PRESETS: Array<{ id: string; label: string; name: string; steps: CustomCompileStep[] }> = [
+  {
+    id: 'acmart_lua',
+    label: 'acmart LuaLaTeX×3 + BibTeX',
+    name: 'acmart LuaLaTeX 完整编译',
+    steps: [{ tool: 'lualatex' }, { tool: 'bibtex' }, { tool: 'lualatex' }, { tool: 'lualatex' }],
+  },
+  {
+    id: 'xe_biber',
+    label: 'XeLaTeX×3 + Biber',
+    name: 'XeLaTeX + Biber',
+    steps: [{ tool: 'xelatex' }, { tool: 'biber' }, { tool: 'xelatex' }, { tool: 'xelatex' }],
+  },
+  {
+    id: 'pdf_shell_escape',
+    label: 'PDFLaTeX (-shell-escape) + BibTeX',
+    name: 'PDFLaTeX (-shell-escape)',
+    steps: [
+      { tool: 'pdflatex', args: '-shell-escape' },
+      { tool: 'bibtex' },
+      { tool: 'pdflatex', args: '-shell-escape' },
+      { tool: 'pdflatex', args: '-shell-escape' },
+    ],
+  },
+];
+
+function syncChainEditorFromDom(): void {
+  const nameInp = document.getElementById('customChainName') as HTMLInputElement | null;
+  if (nameInp) chainEditorState.name = nameInp.value;
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('.chain-step-row'));
+  if (rows.length > 0) {
+    chainEditorState.steps = rows.map((row) => {
+      const toolSel = row.querySelector<HTMLSelectElement>('select[data-chain-step-tool]');
+      const argsInp = row.querySelector<HTMLInputElement>('input[data-chain-step-args]');
+      const tool = ((toolSel?.value || 'lualatex') as BuiltInCompileToolId);
+      const args = argsInp?.value ?? '';
+      return { tool, ...(args ? { args } : {}) };
+    });
+  }
+}
+
+function renderCustomCompileModalBody(): string {
+  const saved = state.settings.customCompileChains || [];
+  const savedHtml =
+    saved.length === 0
+      ? `<div style="font-size:12px;color:var(--text-soft);padding:8px 10px;border:1px dashed var(--border);border-radius:8px;margin-bottom:12px;">暂无已保存的自定义编译链。可在下方自由编排步骤并保存，跨所有 LaTeX 项目全局复用。</div>`
+      : `
+        <div class="chain-saved-list">
+          ${saved
+            .map((c) => {
+              const summary = c.steps.map((s) => (s.args ? `${s.tool} ${s.args}` : s.tool)).join(' → ');
+              const isEditing = chainEditorState.id === c.id;
+              return `
+                <div class="chain-saved-item ${isEditing ? 'editing' : ''}">
+                  <div class="chain-saved-meta">
+                    <div class="chain-saved-title">${escHtml(c.name)}</div>
+                    <div class="chain-saved-steps" title="${escHtml(summary)}">${escHtml(summary)}</div>
+                  </div>
+                  <div style="display:flex;gap:4px;flex-shrink:0;">
+                    <button class="mini-btn" data-action="custom-chain-run" data-chain-id="${escHtml(c.id)}">▶ 编译</button>
+                    <button class="mini-btn" data-action="custom-chain-edit" data-chain-id="${escHtml(c.id)}">✎ 编辑</button>
+                    <button class="mini-btn dismiss" data-action="custom-chain-delete" data-chain-id="${escHtml(c.id)}">🗑 删除</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `;
+
+  const stepsHtml =
+    chainEditorState.steps.length === 0
+      ? `<div style="font-size:12px;color:var(--text-soft);padding:10px;border:1px dashed var(--border);border-radius:8px;text-align:center;">点击下方按钮添加编译步骤</div>`
+      : `
+        <div class="chain-step-list">
+          ${chainEditorState.steps
+            .map((s, idx) => {
+              const isShell = s.tool === 'shell';
+              const placeholder = isShell
+                ? '完整命令，可用 {main_base} / {main_noext} / {dir}'
+                : s.tool === 'bibtex' || s.tool === 'biber'
+                  ? '可选附加参数（默认自动传主文件基名）'
+                  : '可选附加参数，如 -shell-escape';
+              return `
+                <div class="chain-step-row">
+                  <span class="chain-step-num">${idx + 1}</span>
+                  <select class="ver-select" style="max-width:none;width:100%;" data-chain-step-tool="${idx}">
+                    ${COMPILE_TOOL_OPTIONS.map((t) => `<option value="${t.id}" ${s.tool === t.id ? 'selected' : ''}>${escHtml(t.label)}</option>`).join('')}
+                  </select>
+                  <input class="followup-input" style="font-family:monospace;font-size:12px;" type="text" data-chain-step-args="${idx}" value="${escHtml(s.args || '')}" placeholder="${escHtml(placeholder)}" />
+                  <div style="display:flex;gap:3px;">
+                    <button class="mini-btn" data-action="custom-chain-move-step" data-idx="${idx}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
+                    <button class="mini-btn" data-action="custom-chain-move-step" data-idx="${idx}" data-dir="1" ${idx === chainEditorState.steps.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+                    <button class="mini-btn dismiss" data-action="custom-chain-remove-step" data-idx="${idx}" title="移除此步">✕</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `;
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+      <strong style="font-size:12.5px;">已保存的自定义编译链（全局复用 · ${saved.length}）</strong>
+      <button class="mini-btn" data-action="custom-chain-new">+ 新建空白链</button>
+    </div>
+    ${savedHtml}
+
+    <div style="border-top:1px solid var(--border);padding-top:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+        <strong style="font-size:12.5px;">${chainEditorState.id ? '✎ 编辑编译链' : '＋ 新建编译链'}</strong>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          ${CHAIN_PRESETS.map((p) => `<button class="mini-btn" data-action="custom-chain-apply-preset" data-preset="${p.id}">模板: ${escHtml(p.label)}</button>`).join('')}
+        </div>
       </div>
+
       <div class="form-row">
-        <label>自定义编译命令</label>
-        <input id="customCompileCmd" class="followup-input" style="font-family:monospace;" type="text" value="${escHtml(cur)}" />
+        <label>编译链名称</label>
+        <input id="customChainName" class="followup-input" type="text" value="${escHtml(chainEditorState.name)}" placeholder="例如：WWW acmart LuaLaTeX" />
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+
+      <div style="font-size:12px;font-weight:600;color:var(--text-muted);margin-top:8px;">执行步骤（按顺序运行）</div>
+      ${stepsHtml}
+
+      <div style="display:flex;gap:5px;flex-wrap:wrap;margin:8px 0 10px;">
+        ${COMPILE_TOOL_OPTIONS.map((t) => `<button class="mini-btn" data-action="custom-chain-add-step" data-tool="${t.id}">+ ${escHtml(t.label)}</button>`).join('')}
+      </div>
+
+      <div style="font-size:11.5px;color:var(--text-soft);margin-bottom:10px;">
+        内置工具会自动附加 <code>-interaction=nonstopmode -file-line-error -synctex=1</code> 与主文件。可用占位符：<code>{main_base}</code>（如 <code>sigconf.tex</code>）、<code>{main_noext}</code>（如 <code>sigconf</code>）、<code>{main_rel}</code>、<code>{dir}</code>。
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button class="icon-btn" data-action="close-generic-modal">取消</button>
-        <button class="icon-btn primary" data-action="submit-custom-compile">保存并立即编译</button>
+        <button class="icon-btn" data-action="submit-custom-chain" data-run="0">仅保存编译链</button>
+        <button class="icon-btn primary" data-action="submit-custom-chain" data-run="1">保存并立即编译</button>
       </div>
-    `,
-    540,
-  );
+    </div>
+  `;
+}
+
+function rerenderCustomCompileModal(): void {
+  genericModalTitle.textContent = '⚙ 自定义 LaTeX 编译链';
+  genericModalBody.innerHTML = renderCustomCompileModalBody();
+}
+
+function openCustomCompileModal(editChainId?: string): void {
+  if (!state.paper) return;
+  const saved = state.settings.customCompileChains || [];
+  const targetId = editChainId ?? (state.paper.latex?.compile?.recipe === 'custom_chain' ? state.paper.latex.compile.customChainId : undefined);
+  const existing = targetId ? saved.find((c) => c.id === targetId) : undefined;
+  if (existing) {
+    chainEditorState = {
+      id: existing.id,
+      name: existing.name,
+      steps: existing.steps.map((s) => ({ ...s })),
+    };
+  } else {
+    chainEditorState = {
+      id: null,
+      name: '',
+      steps: [{ tool: 'lualatex' }, { tool: 'bibtex' }, { tool: 'lualatex' }, { tool: 'lualatex' }],
+    };
+  }
+  openGenericModal('⚙ 自定义 LaTeX 编译链', renderCustomCompileModalBody(), 680);
 }
 
 function openCompileLogModal(): void {
@@ -1868,7 +2033,7 @@ function openCompileLogModal(): void {
   const errors = cs.issues.filter((i) => i.severity === 'error');
   const warnings = cs.issues.filter((i) => i.severity === 'warning');
   openGenericModal(
-    `🛠 LaTeX 编译日志 · ${COMPILE_RECIPE_LABELS[cs.recipe]}`,
+    `🛠 LaTeX 编译日志 · ${cs.recipeLabel || COMPILE_RECIPE_LABELS[cs.recipe]}`,
     `
       <div class="notice-banner notice-row ${cs.ok ? 'notice-ok' : 'notice-err'}" style="margin-bottom:10px;">
         <span>
@@ -2830,6 +2995,7 @@ function render(): void {
           undoCount: state.undoCount,
           redoCount: state.redoCount,
           compileState: state.compileState,
+          customCompileChains: state.settings.customCompileChains,
         })
       : '';
 
@@ -2851,7 +3017,11 @@ function render(): void {
   `;
 
   if (state.paper && state.compileMenuOpen) {
-    compileMenu.innerHTML = renderCompileDropdownMenu(state.paper, state.compileState);
+    compileMenu.innerHTML = renderCompileDropdownMenu(
+      state.paper,
+      state.compileState,
+      state.settings.customCompileChains,
+    );
   }
 
   applyHighlightsToDom();
@@ -3325,7 +3495,7 @@ document.addEventListener('click', async (e) => {
         state.compileState = res.compileState;
         state.pendingActivityUntil = Date.now() + 120_000;
         render();
-        showToast(`开始编译 (${COMPILE_RECIPE_LABELS[res.compileState.recipe]})...`);
+        showToast(`开始编译 (${res.compileState.recipeLabel || COMPILE_RECIPE_LABELS[res.compileState.recipe]})...`);
       } catch (err) {
         showToast('启动编译失败: ' + (err instanceof Error ? err.message : String(err)));
       }
@@ -3335,10 +3505,14 @@ document.addEventListener('click', async (e) => {
       if (!state.paper) break;
       state.compileMenuOpen = !state.compileMenuOpen;
       if (state.compileMenuOpen) {
-        compileMenu.innerHTML = renderCompileDropdownMenu(state.paper, state.compileState);
+        compileMenu.innerHTML = renderCompileDropdownMenu(
+          state.paper,
+          state.compileState,
+          state.settings.customCompileChains,
+        );
         const rect = actEl.getBoundingClientRect();
         compileMenu.style.top = `${rect.bottom + 4}px`;
-        compileMenu.style.left = `${Math.max(10, Math.min(window.innerWidth - 295, rect.right - 280))}px`;
+        compileMenu.style.left = `${Math.max(10, Math.min(window.innerWidth - 335, rect.right - 315))}px`;
         compileMenu.classList.add('open');
       } else {
         compileMenu.classList.remove('open');
@@ -3348,23 +3522,25 @@ document.addEventListener('click', async (e) => {
     case 'pick-compile-recipe': {
       if (!state.paper) break;
       const recipe = actEl.dataset.recipe as CompileRecipeId;
+      const chainId = actEl.dataset.chainId;
       closeCompileMenu();
-      if (recipe === 'custom') {
-        openCustomCompileModal();
-        break;
-      }
       try {
         const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
           paper_id: state.paper.paperId,
           recipe,
+          ...(recipe === 'custom_chain' && chainId ? { custom_chain_id: chainId } : {}),
         });
         state.compileState = res.compileState;
         if (state.paper.latex) {
-          state.paper.latex.compile = { ...(state.paper.latex.compile || { recipe }), recipe };
+          state.paper.latex.compile = {
+            ...(state.paper.latex.compile || { recipe }),
+            recipe,
+            customChainId: recipe === 'custom_chain' ? chainId : undefined,
+          };
         }
         state.pendingActivityUntil = Date.now() + 120_000;
         render();
-        showToast(`已切换配方并开始编译：${COMPILE_RECIPE_LABELS[recipe]}`);
+        showToast(`已切换配方并开始编译：${res.compileState.recipeLabel || COMPILE_RECIPE_LABELS[recipe]}`);
       } catch (err) {
         showToast('编译启动失败: ' + (err instanceof Error ? err.message : String(err)));
       }
@@ -3374,30 +3550,160 @@ document.addEventListener('click', async (e) => {
       closeCompileMenu();
       openCustomCompileModal();
       break;
-    case 'submit-custom-compile': {
-      if (!state.paper) break;
-      const inp = document.getElementById('customCompileCmd') as HTMLInputElement | null;
-      const cmd = inp?.value.trim() || '';
-      if (!cmd) {
-        showToast('请输入编译命令');
-        return;
+    case 'custom-chain-new':
+      chainEditorState = { id: null, name: '', steps: [{ tool: 'lualatex' }, { tool: 'bibtex' }, { tool: 'lualatex' }, { tool: 'lualatex' }] };
+      rerenderCustomCompileModal();
+      break;
+    case 'custom-chain-edit': {
+      const cid = actEl.dataset.chainId;
+      const found = (state.settings.customCompileChains || []).find((c) => c.id === cid);
+      if (found) {
+        chainEditorState = { id: found.id, name: found.name, steps: found.steps.map((s) => ({ ...s })) };
+        rerenderCustomCompileModal();
       }
+      break;
+    }
+    case 'custom-chain-run': {
+      if (!state.paper) break;
+      const cid = actEl.dataset.chainId;
+      if (!cid) break;
       closeGenericModal();
       try {
         const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
           paper_id: state.paper.paperId,
-          recipe: 'custom',
-          custom_command: cmd,
+          recipe: 'custom_chain',
+          custom_chain_id: cid,
         });
         state.compileState = res.compileState;
         if (state.paper.latex) {
-          state.paper.latex.compile = { ...(state.paper.latex.compile || { recipe: 'custom' }), recipe: 'custom', customCommand: cmd };
+          state.paper.latex.compile = {
+            ...(state.paper.latex.compile || { recipe: 'custom_chain' }),
+            recipe: 'custom_chain',
+            customChainId: cid,
+          };
         }
         state.pendingActivityUntil = Date.now() + 120_000;
         render();
-        showToast('已保存自定义命令并开始编译...');
+        showToast(`已切换编译链并开始编译：${res.compileState.recipeLabel}`);
       } catch (err) {
-        showToast('自定义编译失败: ' + (err instanceof Error ? err.message : String(err)));
+        showToast('编译链启动失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'custom-chain-delete': {
+      const cid = actEl.dataset.chainId;
+      if (!cid) break;
+      const nextChains = (state.settings.customCompileChains || []).filter((c) => c.id !== cid);
+      try {
+        const saved = await callTool<{ settings: ReaderSettings }>('app_save_settings', {
+          settings: { customCompileChains: nextChains },
+        });
+        state.settings = saved.settings;
+        if (chainEditorState.id === cid) {
+          chainEditorState = { id: null, name: '', steps: [{ tool: 'lualatex' }, { tool: 'bibtex' }, { tool: 'lualatex' }, { tool: 'lualatex' }] };
+        }
+        rerenderCustomCompileModal();
+        render();
+        showToast('已删除自定义编译链');
+      } catch (err) {
+        showToast('删除失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+      break;
+    }
+    case 'custom-chain-apply-preset': {
+      const pid = actEl.dataset.preset;
+      const preset = CHAIN_PRESETS.find((p) => p.id === pid);
+      if (preset) {
+        syncChainEditorFromDom();
+        if (!chainEditorState.name.trim()) chainEditorState.name = preset.name;
+        chainEditorState.steps = preset.steps.map((s) => ({ ...s }));
+        rerenderCustomCompileModal();
+      }
+      break;
+    }
+    case 'custom-chain-add-step': {
+      syncChainEditorFromDom();
+      const tool = (actEl.dataset.tool || 'lualatex') as BuiltInCompileToolId;
+      chainEditorState.steps.push({ tool });
+      rerenderCustomCompileModal();
+      break;
+    }
+    case 'custom-chain-move-step': {
+      syncChainEditorFromDom();
+      const idx = Number(actEl.dataset.idx);
+      const dir = Number(actEl.dataset.dir);
+      const target = idx + dir;
+      if (idx >= 0 && idx < chainEditorState.steps.length && target >= 0 && target < chainEditorState.steps.length) {
+        const [item] = chainEditorState.steps.splice(idx, 1);
+        chainEditorState.steps.splice(target, 0, item);
+        rerenderCustomCompileModal();
+      }
+      break;
+    }
+    case 'custom-chain-remove-step': {
+      syncChainEditorFromDom();
+      const idx = Number(actEl.dataset.idx);
+      if (idx >= 0 && idx < chainEditorState.steps.length) {
+        chainEditorState.steps.splice(idx, 1);
+        rerenderCustomCompileModal();
+      }
+      break;
+    }
+    case 'submit-custom-chain': {
+      syncChainEditorFromDom();
+      const name = chainEditorState.name.trim();
+      if (!name) {
+        showToast('请填写编译链名称');
+        return;
+      }
+      const cleanedSteps: CustomCompileStep[] = chainEditorState.steps
+        .map((s) => ({
+          tool: s.tool,
+          ...(s.args && s.args.trim() ? { args: s.args.trim() } : {}),
+        }))
+        .filter((s) => s.tool !== 'shell' || Boolean(s.args));
+      if (cleanedSteps.length === 0) {
+        showToast('请至少添加一个有效编译步骤（自定义命令不可为空）');
+        return;
+      }
+      const chainId = chainEditorState.id || `chain_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextChain: CustomCompileChain = { id: chainId, name, steps: cleanedSteps };
+      const existingList = state.settings.customCompileChains || [];
+      const nextList = existingList.some((c) => c.id === chainId)
+        ? existingList.map((c) => (c.id === chainId ? nextChain : c))
+        : [...existingList, nextChain];
+      const shouldRun = actEl.dataset.run === '1';
+      try {
+        const saved = await callTool<{ settings: ReaderSettings }>('app_save_settings', {
+          settings: { customCompileChains: nextList },
+        });
+        state.settings = saved.settings;
+        chainEditorState.id = chainId;
+        if (shouldRun && state.paper) {
+          closeGenericModal();
+          const res = await callTool<{ compileState: CompileJobState }>('app_start_compile', {
+            paper_id: state.paper.paperId,
+            recipe: 'custom_chain',
+            custom_chain_id: chainId,
+          });
+          state.compileState = res.compileState;
+          if (state.paper.latex) {
+            state.paper.latex.compile = {
+              ...(state.paper.latex.compile || { recipe: 'custom_chain' }),
+              recipe: 'custom_chain',
+              customChainId: chainId,
+            };
+          }
+          state.pendingActivityUntil = Date.now() + 120_000;
+          render();
+          showToast(`已保存并开始编译：${res.compileState.recipeLabel}`);
+        } else {
+          rerenderCustomCompileModal();
+          render();
+          showToast(`已保存自定义编译链「${name}」`);
+        }
+      } catch (err) {
+        showToast('保存自定义编译链失败: ' + (err instanceof Error ? err.message : String(err)));
       }
       break;
     }
@@ -4826,6 +5132,21 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('change', async (e) => {
   const target = e.target as HTMLElement;
+  if (target.matches('select[data-chain-step-tool]')) {
+    syncChainEditorFromDom();
+    const idx = Number(target.getAttribute('data-chain-step-tool'));
+    const tool = (target as HTMLSelectElement).value as BuiltInCompileToolId;
+    const argsInp = document.querySelector<HTMLInputElement>(`input[data-chain-step-args="${idx}"]`);
+    if (argsInp) {
+      argsInp.placeholder =
+        tool === 'shell'
+          ? '完整命令，可用 {main_base} / {main_noext} / {dir}'
+          : tool === 'bibtex' || tool === 'biber'
+            ? '可选附加参数（默认自动传主文件基名）'
+            : '可选附加参数，如 -shell-escape';
+    }
+    return;
+  }
   if (target.id === 'paperSelect') {
     const pid = (target as HTMLSelectElement).value;
     if (pid) await openPaper(pid, true);

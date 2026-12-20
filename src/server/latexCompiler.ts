@@ -7,6 +7,7 @@ import {
   CompileJobState,
   CompileLogIssue,
   CompileRecipeId,
+  CustomCompileChain,
 } from '../shared/types.js';
 import { readPdfPageCount } from './pdfImporter.js';
 
@@ -50,24 +51,84 @@ const UNCONDITIONAL_AUX_EXTENSIONS = [
 // Only delete .log / .out when their basename stem matches a .tex file in the project
 const STEM_SCOPED_AUX_EXTENSIONS = ['.log', '.out'];
 
-function buildStepsForRecipe(
+function tokenizeShellArgs(raw: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && inDouble && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === '"' || next === '\\' || next === '$') {
+        cur += next;
+        i++;
+        hasToken = true;
+        continue;
+      }
+    }
+    if (/\s/.test(ch) && !inSingle && !inDouble) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) args.push(cur);
+  return args;
+}
+
+function expandPlaceholders(
+  raw: string,
+  ctx: { mainRel: string; mainBase: string; baseNoExt: string; mainRelNoExt: string; projectDir: string },
+  shellDefaultMainBase: boolean,
+): string {
+  return raw
+    .replace(/\{main_rel\}/g, ctx.mainRel)
+    .replace(/\{main_base\}/g, ctx.mainBase)
+    .replace(/\{main_noext\}/g, shellDefaultMainBase ? ctx.baseNoExt : ctx.mainRelNoExt)
+    .replace(/\{main\}/g, shellDefaultMainBase ? ctx.mainBase : ctx.mainRel)
+    .replace(/\{dir\}/g, ctx.projectDir);
+}
+
+export function buildStepsForRecipe(
   recipe: CompileRecipeId,
   mainTexRel: string,
   projectDir: string,
-  customCommand?: string,
+  options?: { customCommand?: string; customChain?: CustomCompileChain },
 ): { compileCwd: string; pdfAbs: string; pdfRel: string; steps: CompileStepSpec[] } {
   const mainAbs = path.resolve(projectDir, mainTexRel);
   const compileCwd = path.dirname(mainAbs);
   const mainBase = path.basename(mainAbs);
   const baseNoExt = mainBase.replace(/\.tex$/i, '');
+  const mainRelNoExt = mainTexRel.replace(/\.tex$/i, '');
   const pdfAbs = path.join(compileCwd, `${baseNoExt}.pdf`);
   const pdfRel = path.relative(projectDir, pdfAbs).replace(/\\/g, '/');
   const texFlags = ['-interaction=nonstopmode', '-file-line-error', '-synctex=1'];
+  const placeholderCtx = { mainRel: mainTexRel, mainBase, baseNoExt, mainRelNoExt, projectDir };
 
   let steps: CompileStepSpec[];
   switch (recipe) {
     case 'pdflatex':
       steps = [{ label: 'pdflatex', cmd: 'pdflatex', args: [...texFlags, mainBase], cwd: compileCwd }];
+      break;
+    case 'lualatex':
+      steps = [{ label: 'lualatex', cmd: 'lualatex', args: [...texFlags, mainBase], cwd: compileCwd }];
       break;
     case 'xelatex':
       steps = [{ label: 'xelatex', cmd: 'xelatex', args: [...texFlags, mainBase], cwd: compileCwd }];
@@ -93,6 +154,14 @@ function buildStepsForRecipe(
         { label: 'pdflatex (3/3)', cmd: 'pdflatex', args: [...texFlags, mainBase], cwd: compileCwd },
       ];
       break;
+    case 'lualatex_bibtex':
+      steps = [
+        { label: 'lualatex (1/3)', cmd: 'lualatex', args: [...texFlags, mainBase], cwd: compileCwd },
+        { label: 'bibtex', cmd: 'bibtex', args: [baseNoExt], cwd: compileCwd, isBibStep: true },
+        { label: 'lualatex (2/3)', cmd: 'lualatex', args: [...texFlags, mainBase], cwd: compileCwd },
+        { label: 'lualatex (3/3)', cmd: 'lualatex', args: [...texFlags, mainBase], cwd: compileCwd },
+      ];
+      break;
     case 'xelatex_bibtex':
       steps = [
         { label: 'xelatex (1/3)', cmd: 'xelatex', args: [...texFlags, mainBase], cwd: compileCwd },
@@ -109,15 +178,94 @@ function buildStepsForRecipe(
         { label: 'pdflatex (3/3)', cmd: 'pdflatex', args: [...texFlags, mainBase], cwd: compileCwd },
       ];
       break;
+    case 'custom_chain': {
+      const chain = options?.customChain;
+      if (!chain || !Array.isArray(chain.steps) || chain.steps.length === 0) {
+        throw new Error('未找到指定的自定义编译链，请重新选择或配置');
+      }
+      const totals = new Map<string, number>();
+      for (const s of chain.steps) {
+        totals.set(s.tool, (totals.get(s.tool) || 0) + 1);
+      }
+      const seen = new Map<string, number>();
+      steps = chain.steps.map((s) => {
+        const occ = (seen.get(s.tool) || 0) + 1;
+        seen.set(s.tool, occ);
+        const total = totals.get(s.tool) || 1;
+        const defaultLabel = total > 1 ? `${s.tool} (${occ}/${total})` : s.tool;
+        const rawArgs = (s.args || '').trim();
+        if (s.tool === 'shell') {
+          if (!rawArgs) throw new Error('自定义编译链中的 shell 命令不能为空');
+          const expanded = expandPlaceholders(rawArgs, placeholderCtx, true);
+          return {
+            label: s.label || expanded.slice(0, 48),
+            cmd: expanded,
+            args: [],
+            cwd: compileCwd,
+            shell: true,
+          };
+        }
+        if (s.tool === 'bibtex' || s.tool === 'biber') {
+          const hasMainNoExt = /\{main_noext\}/.test(rawArgs);
+          const extraArgs = rawArgs ? tokenizeShellArgs(expandPlaceholders(rawArgs, placeholderCtx, true)) : [];
+          return {
+            label: s.label || defaultLabel,
+            cmd: s.tool,
+            args: hasMainNoExt ? extraArgs : [...extraArgs, baseNoExt],
+            cwd: compileCwd,
+            isBibStep: true,
+          };
+        }
+        if (s.tool === 'latexmk') {
+          if (!rawArgs) {
+            return {
+              label: s.label || 'latexmk -pdf',
+              cmd: 'latexmk',
+              args: ['-pdf', ...texFlags, mainBase],
+              cwd: compileCwd,
+            };
+          }
+          const hasTarget = /\{(?:main|main_base|main_rel)\}/.test(rawArgs);
+          const extraArgs = tokenizeShellArgs(expandPlaceholders(rawArgs, placeholderCtx, true));
+          return {
+            label: s.label || defaultLabel,
+            cmd: 'latexmk',
+            args: hasTarget ? extraArgs : [...extraArgs, mainBase],
+            cwd: compileCwd,
+          };
+        }
+        // pdflatex / xelatex / lualatex
+        const hasTarget = /\{(?:main|main_base|main_rel)\}/.test(rawArgs);
+        const extraArgs = rawArgs ? tokenizeShellArgs(expandPlaceholders(rawArgs, placeholderCtx, true)) : [];
+        const hasFlag = (prefix: string) => extraArgs.some((a) => a.startsWith(prefix));
+        const filteredFlags = texFlags.filter((f) => {
+          if (f.startsWith('-interaction=')) return !hasFlag('-interaction=');
+          if (f === '-file-line-error') return !hasFlag('-file-line-error');
+          if (f.startsWith('-synctex=')) return !hasFlag('-synctex=');
+          return true;
+        });
+        return {
+          label: s.label || defaultLabel,
+          cmd: s.tool,
+          args: hasTarget ? [...filteredFlags, ...extraArgs] : [...filteredFlags, ...extraArgs, mainBase],
+          cwd: compileCwd,
+        };
+      });
+      break;
+    }
     case 'custom': {
-      const raw = (customCommand || '').trim();
+      const raw = (options?.customCommand || '').trim();
       if (!raw) throw new Error('请先在编译设置中填写自定义编译命令');
-      const mainRelNoExt = mainTexRel.replace(/\.tex$/i, '');
-      const expanded = raw
-        .replace(/\{main\}/g, mainTexRel)
-        .replace(/\{main_noext\}/g, mainRelNoExt)
-        .replace(/\{dir\}/g, projectDir);
-      steps = [{ label: expanded.slice(0, 48), cmd: expanded, args: [], cwd: projectDir, shell: true }];
+      const lines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => Boolean(l) && !l.startsWith('#'));
+      if (lines.length === 0) throw new Error('请先在编译设置中填写自定义编译命令');
+      steps = lines.map((line, idx) => {
+        const expanded = expandPlaceholders(line, placeholderCtx, false);
+        const prefix = lines.length > 1 ? `(${idx + 1}/${lines.length}) ` : '';
+        return { label: `${prefix}${expanded.slice(0, 44)}`, cmd: expanded, args: [], cwd: projectDir, shell: true };
+      });
       break;
     }
   }
@@ -201,7 +349,7 @@ export class LatexCompileManager {
 
   startCompile(
     paperId: string,
-    options?: { recipe?: CompileRecipeId; customCommand?: string },
+    options?: { recipe?: CompileRecipeId; customChainId?: string; customCommand?: string },
   ): CompileJobState {
     const paper = this.store.getPaper(paperId);
     if (!paper || !paper.latex?.projectDir) {
@@ -214,22 +362,37 @@ export class LatexCompileManager {
     }
 
     const recipe = options?.recipe || paper.latex.compile?.recipe || 'pdflatex_bibtex';
+    const customChainId =
+      options?.customChainId ?? (recipe === 'custom_chain' ? paper.latex.compile?.customChainId : undefined);
     const customCommand = options?.customCommand ?? paper.latex.compile?.customCommand;
-    const plan = buildStepsForRecipe(recipe, paper.latex.mainTexRelPath, paper.latex.projectDir, customCommand);
+    const customChain =
+      recipe === 'custom_chain'
+        ? this.store.getSettings().customCompileChains.find((c) => c.id === customChainId)
+        : undefined;
+    const plan = buildStepsForRecipe(recipe, paper.latex.mainTexRelPath, paper.latex.projectDir, {
+      customCommand,
+      customChain,
+    });
     const { steps } = plan;
 
     // Save selected recipe as project's remembered default
     this.store.updatePaperMetadata(paperId, {
       compileConfig: {
         recipe,
+        customChainId: recipe === 'custom_chain' ? customChainId : undefined,
         customCommand,
       },
     });
 
+    const recipeLabel = customChain
+      ? `${customChain.name} (${customChain.steps.map((s) => s.label || s.tool).join(' → ')})`
+      : COMPILE_RECIPE_LABELS[recipe] || recipe;
+
     const jobState: CompileJobState = {
       running: true,
       recipe,
-      recipeLabel: COMPILE_RECIPE_LABELS[recipe] || recipe,
+      ...(customChain ? { customChainId: customChain.id } : {}),
+      recipeLabel,
       stepIndex: 0,
       stepTotal: steps.length,
       currentStep: `准备运行 ${steps[0].label}...`,

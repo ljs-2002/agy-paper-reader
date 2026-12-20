@@ -220,7 +220,10 @@
     position: fixed;
     display: none;
     flex-direction: column;
-    min-width: 275px;
+    min-width: 305px;
+    max-width: 360px;
+    max-height: min(75vh, 520px);
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 9px;
@@ -246,7 +249,61 @@
   }
   .dropdown-item:hover { background: var(--surface-subtle); }
   .dropdown-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .dropdown-item-col { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; gap: 1px; }
+  .dropdown-item-sub {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--text-soft);
+    max-width: 295px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .dropdown-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+
+  /* Custom Compile Chain Builder */
+  .chain-saved-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .chain-saved-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-subtle);
+  }
+  .chain-saved-item.editing { border-color: var(--accent); background: var(--accent-soft); }
+  .chain-saved-meta { min-width: 0; flex: 1; }
+  .chain-saved-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .chain-saved-steps {
+    font-size: 11px;
+    color: var(--text-soft);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chain-step-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+  .chain-step-row {
+    display: grid;
+    grid-template-columns: 22px 118px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+  }
+  .chain-step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
 
   /* Countdown & Page Count Pills */
   .deadline-pill {

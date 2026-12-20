@@ -14,13 +14,39 @@ export type TranslationEngineMode = 'agent_flash' | 'external_api' | 'agent_main
 
 export type CompileRecipeId =
   | 'pdflatex_bibtex'
+  | 'lualatex_bibtex'
   | 'xelatex_bibtex'
   | 'pdflatex_biber'
   | 'pdflatex'
+  | 'lualatex'
   | 'xelatex'
   | 'bibtex'
   | 'latexmk'
+  | 'custom_chain'
   | 'custom';
+
+export type BuiltInCompileToolId =
+  | 'pdflatex'
+  | 'xelatex'
+  | 'lualatex'
+  | 'bibtex'
+  | 'biber'
+  | 'latexmk'
+  | 'shell';
+
+export interface CustomCompileStep {
+  tool: BuiltInCompileToolId;
+  /** Optional extra CLI flags for built-in tools (e.g. "-shell-escape"), or full command string when tool === 'shell' */
+  args?: string;
+  /** Optional custom step label */
+  label?: string;
+}
+
+export interface CustomCompileChain {
+  id: string;
+  name: string;
+  steps: CustomCompileStep[];
+}
 
 export type ApiProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages';
 export type ProxyMode = 'system' | 'direct' | 'custom';
@@ -81,6 +107,7 @@ export interface ReaderSettings {
   reviewProfileId?: string | null;
   translationProfileId?: string | null;
   customReviewTemplates: ReviewTemplate[];
+  customCompileChains: CustomCompileChain[];
   globalGlossary: ProjectGlossary;
   skillBindings: SkillBindingsConfig;
 }
@@ -141,6 +168,7 @@ export interface BibEntry {
 
 export interface LatexCompileConfig {
   recipe: CompileRecipeId;
+  customChainId?: string;
   customCommand?: string;
   outputPdfRelPath?: string;
   lastCompiledAt?: string;
@@ -433,6 +461,7 @@ export interface CompileLogIssue {
 export interface CompileJobState {
   running: boolean;
   recipe: CompileRecipeId;
+  customChainId?: string;
   recipeLabel: string;
   stepIndex: number;
   stepTotal: number;
@@ -534,17 +563,21 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   reviewProfileId: null,
   translationProfileId: null,
   customReviewTemplates: [],
+  customCompileChains: [],
   globalGlossary: { rules: [], styleNotes: '' },
   skillBindings: { agentSkills: [], externalSkills: [] },
 };
 
 export const COMPILE_RECIPE_LABELS: Record<CompileRecipeId, string> = {
   pdflatex_bibtex: 'pdflatex → bibtex → pdflatex×2 (完整英文编译)',
+  lualatex_bibtex: 'lualatex → bibtex → lualatex×2 (acmart / 无障碍推荐)',
   xelatex_bibtex: 'xelatex → bibtex → xelatex×2 (完整 XeLaTeX 编译)',
   pdflatex_biber: 'pdflatex → biber → pdflatex×2 (biblatex 完整编译)',
   pdflatex: 'PDFLaTeX (单次快编)',
+  lualatex: 'LuaLaTeX (单次快编)',
   xelatex: 'XeLaTeX (单次快编)',
   bibtex: 'BibTeX (仅编译参考文献)',
   latexmk: 'LaTeXmk (增量编译)',
+  custom_chain: '自定义编译链',
   custom: '自定义编译命令',
 };

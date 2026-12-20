@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1?style=flat-square" alt="Antigravity Plugin" />
-    <img src="https://img.shields.io/badge/version-0.2.0-10b981?style=flat-square" alt="Version 0.2.0" />
+    <img src="https://img.shields.io/badge/version-0.2.1-10b981?style=flat-square" alt="Version 0.2.1" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/python-3%20%2B%20PyMuPDF-3776ab?style=flat-square" alt="Python 3 + PyMuPDF" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
@@ -82,7 +82,7 @@
 - **分章工程解析与实时监听**：自动展开 `\input` / `\include` 分章 `.tex`、`.bib` 参考文献与本地图表，内置 KaTeX 公式渲染，磁盘改动后自动重载并标注待更新译文（`zhStale`）。
 - **Git 优先版本管理与四栏中英 Diff**：一键存版号（仅安全提交 `.tex`/`.bib`，无 Git 时自动降级本地快照）并按版本缓存中文译文；支持行内与四栏双语对比（`[旧英 | 新英 | 旧中 | 新中]`），以及一键导出带 `\pradd`/`\prdel` 标色的独立修订版 `.tex` 目录。
 - **内联多方案 AI 修改提案与持久化 Undo/Redo**：通过 `propose_revisions` 在正文段落下方内联展示方案 A/B/C（含同步中文翻译与跨段 `ripple` 关联修改），支持逐块采纳/放弃、过期冲突拦截以及跨重启持久化的 `Ctrl+Z` / `Ctrl+Y` 撤销重做。
-- **显式编译链一键编译**：顶部提供类似 LaTeX Workshop 的配方切换（`pdflatex -> bibtex -> pdflatex*2`、`xelatex -> bibtex -> xelatex*2`、`latexmk`、单步引擎或自定义命令），实时回显页数、解析错误/警告日志、清理辅助文件与终止编译。
+- **显式编译链一键编译与自定义编译链**：顶部提供类似 LaTeX Workshop 的配方切换（`pdflatex -> bibtex -> pdflatex*2`、`lualatex -> bibtex -> lualatex*2` 且导入含 `\DocumentMetadata` 的 `acmart` 工程时自动默认选中、`xelatex -> bibtex -> xelatex*2`、`pdflatex -> biber -> pdflatex*2`、`latexmk`、单步引擎，以及支持自由编排并跨项目全局复用的**多步自定义编译链**），实时回显页数、解析错误/警告日志、清理辅助文件与终止编译。
 
 ### 外部模型模拟审稿、全局写作 Skills 与静态体检 *(v0.2.0 新增)*
 - **免密同步 Code Reviewer 与审稿/翻译分通道**：自动只读同步 `code-reviewer` 已配置的 API Profile，也支持添加独立 Profile；可分别为翻译（Flash 轻量通道 / 外部快速 API / 主对话）与外部强模型审稿指定不同模型。
@@ -131,7 +131,7 @@ flowchart LR
 
 ### 方式一：下载 Release 压缩包 *（推荐，免编译）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.2.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.2.1.zip`。
 2. 将压缩包内的 `paper-reader/` 文件夹解压到 Antigravity 全局插件目录（需安装在 Agent 后端所在主机）：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\paper-reader\`
    - **macOS / Linux**：`~/.gemini/config/plugins/paper-reader/`
@@ -170,7 +170,7 @@ npm run build   # 自动打包 dist/server.cjs 与 dist/ui.html 并同步到 ~/.
 | **导入分章 LaTeX 工程** | 在**写论文模式** → `项目/导入` 标签页输入本地 LaTeX 工程目录 → 点击 `📝 导入 LaTeX 工程`，或对 Agent 说 `"把 <目录> 导入 Paper Reader"`。 |
 | **存版号与四栏中英 Diff** | 点击顶部 `存版号` 创建 Git Tag（或本地快照）并缓存译文；切换 `行内 Git` / `双栏对比` 查看 `[旧英 \| 新英 \| 旧中 \| 新中]`，支持 `仅看改动` 与导出 `标色.tex`。 |
 | **内联多方案 AI 修改提案** | 点击段落/章节旁 `✨ 请 Agent 改此段` 或从审稿卡片转交修改；在正文下方对比 `方案 A / B / C`，逐块 `✓ 接受写回` 或 `✕ 叉掉`，支持跨重启 `Ctrl+Z` / `Ctrl+Y` 撤销重做。 |
-| **配方化一键编译** | 在顶部 `▶ 编译` 旁选择显式编译链（`pdflatex+bib`、`xelatex+bib`、`latexmk` 或自定义命令），实时回显页数（`📄 N 页`）、结构化报错日志与辅助文件清理。 |
+| **配方化一键编译** | 在顶部 `▶ 编译` 旁选择显式编译链（`pdflatex+bib`、`lualatex+bib`、`xelatex+bib`、`latexmk`），或点 `⚙ 管理 / 新建自定义编译链...` 编排可全局复用的多步编译链；实时回显页数（`📄 N 页`）、结构化报错日志与辅助文件清理。 |
 | **模拟审稿与 PaperReview.ai** | 打开右侧抽屉 → `⚖ 模拟审稿` → 发起目标顶会外部模型审稿、粘贴 **PaperReview.ai** Token 自动后台轮询或粘贴 OpenReview 意见；每条缺点可点 `💡 附思路转交主对话修改`。 |
 | **全局设置与写作 Skills** | 点击右上角 `⚙ 设置` 打开居中弹窗，统一配置 **API 与翻译通道**、**写作 Skills（主 Agent / 外部模型分开勾选 + 搜索）**、**术语与风格** 和 **高亮标签**。 |
 | **本地静态体检** | 打开右侧抽屉 → `🩺 体检`，离线排查缺失 `\cite` / `\ref`、未引用图表、`Fig.`/`Figure` 混用、`TODO`/`??` 与术语规范冲突。 |
@@ -199,7 +199,7 @@ npm test            # 运行 MCP 服务与存储端到端测试
 npm run pack        # 构建、同步并生成 release/paper-reader-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
+推送版本标签（例如 `git tag v0.2.1 && git push origin v0.2.1`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
 
 ---
 

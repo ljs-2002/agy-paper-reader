@@ -4,6 +4,7 @@ import {
   COMPILE_RECIPE_LABELS,
   CompileJobState,
   CompileRecipeId,
+  CustomCompileChain,
   DeadlineConfig,
   DeadlineEntry,
   DiffBlockPair,
@@ -100,6 +101,7 @@ export function renderWritingSubbar(params: {
   undoCount: number;
   redoCount: number;
   compileState: CompileJobState | null;
+  customCompileChains?: CustomCompileChain[];
 }): string {
   const {
     paper,
@@ -112,21 +114,36 @@ export function renderWritingSubbar(params: {
     undoCount,
     redoCount,
     compileState,
+    customCompileChains = [],
   } = params;
 
   const isLatex = paper.sourceType === 'latex';
   const pageCount = compileState?.pageCount ?? paper.compiledPageCount ?? paper.latex?.compile?.lastPageCount;
   const activeRecipe: CompileRecipeId = paper.latex?.compile?.recipe || 'pdflatex_bibtex';
+  const activeChainId = paper.latex?.compile?.customChainId;
+  const activeChain =
+    activeRecipe === 'custom_chain' ? customCompileChains.find((c) => c.id === activeChainId) : undefined;
+  const shortChainName = activeChain
+    ? activeChain.name.length > 14
+      ? `${activeChain.name.slice(0, 14)}…`
+      : activeChain.name
+    : '自定义链';
   const recipeShort: Record<CompileRecipeId, string> = {
     pdflatex_bibtex: 'pdflatex+bib',
+    lualatex_bibtex: 'lualatex+bib',
     xelatex_bibtex: 'xelatex+bib',
     pdflatex_biber: 'pdflatex+biber',
     pdflatex: 'PDFLaTeX',
+    lualatex: 'LuaLaTeX',
     xelatex: 'XeLaTeX',
     bibtex: 'BibTeX',
     latexmk: 'LaTeXmk',
+    custom_chain: shortChainName,
     custom: '自定义',
   };
+  const compileBtnTitle = activeChain
+    ? `${activeChain.name}: ${activeChain.steps.map((s) => s.label || s.tool).join(' → ')}`
+    : COMPILE_RECIPE_LABELS[activeRecipe];
 
   const versionOpts = (selectedId: string, includeNone = false) => {
     const out: string[] = [];
@@ -182,10 +199,10 @@ export function renderWritingSubbar(params: {
           <button class="icon-btn" data-action="undo-edit" ${undoCount === 0 ? 'disabled' : ''} title="持久化撤销上次写回 (Ctrl+Z)，当前可撤 ${undoCount} 步">↶ ${undoCount > 0 ? undoCount : ''}</button>
           <button class="icon-btn" data-action="redo-edit" ${redoCount === 0 ? 'disabled' : ''} title="重做 (Ctrl+Y)">↷</button>
           <div class="split-btn">
-            <button class="icon-btn ${compileState?.running ? 'active' : 'primary'}" data-action="run-compile" title="${escHtml(COMPILE_RECIPE_LABELS[activeRecipe])}">
+            <button class="icon-btn ${compileState?.running ? 'active' : 'primary'}" data-action="run-compile" title="${escHtml(compileBtnTitle)}">
               ${compileState?.running ? `⏳ ${escHtml(compileState.currentStep.slice(0, 22))}` : `▶ 编译 (${escHtml(recipeShort[activeRecipe])})`}
             </button>
-            <button class="icon-btn ${compileState?.running ? 'active' : 'primary'}" data-action="toggle-compile-menu" title="切换编译配方 / 终止 / 清理辅助文件">▾</button>
+            <button class="icon-btn ${compileState?.running ? 'active' : 'primary'}" data-action="toggle-compile-menu" title="切换编译配方 / 管理自定义编译链 / 清理辅助文件">▾</button>
           </div>
           ${
             compileState?.running
@@ -211,18 +228,57 @@ export function renderWritingSubbar(params: {
   `;
 }
 
-export function renderCompileDropdownMenu(paper: PaperDocument, compileState: CompileJobState | null): string {
+export function renderCompileDropdownMenu(
+  paper: PaperDocument,
+  compileState: CompileJobState | null,
+  customChains: CustomCompileChain[] = [],
+): string {
   const current: CompileRecipeId = paper.latex?.compile?.recipe || 'pdflatex_bibtex';
+  const currentChainId = paper.latex?.compile?.customChainId;
+  const legacyCustomCmd = (paper.latex?.compile?.customCommand || '').trim();
   const order: CompileRecipeId[] = [
     'pdflatex_bibtex',
+    'lualatex_bibtex',
     'xelatex_bibtex',
     'pdflatex_biber',
     'pdflatex',
+    'lualatex',
     'xelatex',
     'bibtex',
     'latexmk',
-    'custom',
   ];
+
+  const customSection =
+    customChains.length > 0 || (current === 'custom' && legacyCustomCmd)
+      ? `
+    <div class="dropdown-sep"></div>
+    <div style="font-size:11px;font-weight:700;color:var(--text-soft);padding:3px 8px;">自定义编译链（全局复用）</div>
+    ${customChains
+      .map((chain) => {
+        const isActive = current === 'custom_chain' && currentChainId === chain.id;
+        const summary = chain.steps.map((s) => s.label || s.tool).join(' → ');
+        return `
+      <button class="dropdown-item ${isActive ? 'active' : ''}" data-action="pick-compile-recipe" data-recipe="custom_chain" data-chain-id="${escHtml(chain.id)}">
+        <span class="dropdown-item-col">
+          <span>${isActive ? '✓ ' : '⛓ '}${escHtml(chain.name)}</span>
+          <span class="dropdown-item-sub">${escHtml(summary)}</span>
+        </span>
+      </button>`;
+      })
+      .join('')}
+    ${
+      current === 'custom' && legacyCustomCmd
+        ? `
+      <button class="dropdown-item active" data-action="pick-compile-recipe" data-recipe="custom">
+        <span class="dropdown-item-col">
+          <span>✓ 旧版自定义命令</span>
+          <span class="dropdown-item-sub">${escHtml(legacyCustomCmd.replace(/\r?\n/g, ' ; '))}</span>
+        </span>
+      </button>`
+        : ''
+    }
+  `
+      : '';
 
   return `
     <div style="font-size:11px;font-weight:700;color:var(--text-soft);padding:3px 8px;">选择编译配方（按项目记忆）</div>
@@ -235,8 +291,9 @@ export function renderCompileDropdownMenu(paper: PaperDocument, compileState: Co
     `,
       )
       .join('')}
+    ${customSection}
     <div class="dropdown-sep"></div>
-    <button class="dropdown-item" data-action="open-custom-compile">⚙ 配置自定义编译命令...</button>
+    <button class="dropdown-item" data-action="open-custom-compile">⚙ 管理 / 新建自定义编译链...</button>
     <button class="dropdown-item" data-action="clean-aux">🧹 清理辅助文件 (.aux/.log/.blg...)</button>
     ${compileState?.running ? `<button class="dropdown-item" style="color:var(--tag-red-fg);" data-action="cancel-compile">■ 终止 LaTeX 编译器进程</button>` : ''}
     <button class="dropdown-item" data-action="open-compiled-pdf">📄 打开编译好的 PDF</button>

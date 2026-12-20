@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  BuiltInCompileToolId,
+  CustomCompileChain,
+  CustomCompileStep,
   DEFAULT_SETTINGS,
   DEFAULT_TAGS,
   DeadlineConfig,
@@ -107,6 +110,50 @@ export function readJsonSafe<T>(filePath: string, fallback: T): T {
   }
 }
 
+const VALID_COMPILE_TOOLS = new Set<BuiltInCompileToolId>([
+  'pdflatex',
+  'xelatex',
+  'lualatex',
+  'bibtex',
+  'biber',
+  'latexmk',
+  'shell',
+]);
+
+function sanitizeCustomCompileChains(raw: unknown): CustomCompileChain[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomCompileChain[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= 30) break;
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<CustomCompileChain>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!id || !name || seen.has(id) || !Array.isArray(obj.steps)) continue;
+    const steps: CustomCompileStep[] = [];
+    for (const s of obj.steps) {
+      if (steps.length >= 20) break;
+      if (!s || typeof s !== 'object') continue;
+      const so = s as Partial<CustomCompileStep>;
+      if (typeof so.tool !== 'string' || !VALID_COMPILE_TOOLS.has(so.tool as BuiltInCompileToolId)) continue;
+      const tool = so.tool as BuiltInCompileToolId;
+      const args = typeof so.args === 'string' ? so.args.trim() : undefined;
+      const label = typeof so.label === 'string' ? so.label.trim() : undefined;
+      if (tool === 'shell' && !args) continue;
+      steps.push({
+        tool,
+        ...(args ? { args } : {}),
+        ...(label ? { label } : {}),
+      });
+    }
+    if (steps.length === 0) continue;
+    seen.add(id);
+    out.push({ id, name, steps });
+  }
+  return out;
+}
+
 export interface PaperRevisions {
   paperRev: number;
   notesRev: number;
@@ -202,6 +249,7 @@ export class PaperReaderStore {
       reviewProfileId: saved.reviewProfileId ?? null,
       translationProfileId: saved.translationProfileId ?? null,
       customReviewTemplates: Array.isArray(saved.customReviewTemplates) ? saved.customReviewTemplates : [],
+      customCompileChains: sanitizeCustomCompileChains(saved.customCompileChains),
       globalGlossary,
       skillBindings,
     };
@@ -263,6 +311,9 @@ export class PaperReaderStore {
       customReviewTemplates: Array.isArray(partial.customReviewTemplates)
         ? partial.customReviewTemplates
         : current.customReviewTemplates,
+      customCompileChains: Array.isArray(partial.customCompileChains)
+        ? sanitizeCustomCompileChains(partial.customCompileChains)
+        : current.customCompileChains,
       globalGlossary: nextGlobalGlossary,
       skillBindings: nextSkillBindings,
     };

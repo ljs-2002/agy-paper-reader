@@ -348,12 +348,37 @@ export function detectMainTexFile(reader: VirtualFileReader, explicitMain?: stri
 }
 
 export function suggestDefaultCompileRecipe(mainTexContent: string): CompileRecipeId {
-  if (/%\s*!TeX\s+program\s*=\s*xelatex/i.test(mainTexContent) || /\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|ctex|fontspec)\}/.test(mainTexContent)) {
+  // 1. Respect explicit TeX magic comments first
+  if (/%\s*!TeX\s+program\s*=\s*lualatex/i.test(mainTexContent)) {
+    return 'lualatex_bibtex';
+  }
+  if (/%\s*!TeX\s+program\s*=\s*xelatex/i.test(mainTexContent)) {
     return 'xelatex_bibtex';
   }
+  if (/%\s*!TeX\s+program\s*=\s*pdflatex/i.test(mainTexContent)) {
+    return /\\usepackage(?:\[[^\]]*\])?\{biblatex\}/.test(mainTexContent)
+      ? 'pdflatex_biber'
+      : 'pdflatex_bibtex';
+  }
+
+  // 2. Detect LuaLaTeX / modern acmart v2.22+ accessible PDF tagging (\DocumentMetadata)
+  if (
+    /\\DocumentMetadata\s*\{/.test(mainTexContent) ||
+    /\\usepackage(?:\[[^\]]*\])?\{(?:luacode|luatexja|luatextra)\}/.test(mainTexContent)
+  ) {
+    return 'lualatex_bibtex';
+  }
+
+  // 3. Detect XeLaTeX / CJK packages
+  if (/\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|ctex|fontspec)\}/.test(mainTexContent)) {
+    return 'xelatex_bibtex';
+  }
+
+  // 4. Detect biblatex
   if (/\\usepackage(?:\[[^\]]*\])?\{biblatex\}/.test(mainTexContent)) {
     return 'pdflatex_biber';
   }
+
   return 'pdflatex_bibtex';
 }
 

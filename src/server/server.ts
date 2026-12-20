@@ -150,14 +150,29 @@ const NoteInputSchema = z.object({
 
 const CompileRecipeSchema = z.enum([
   'pdflatex_bibtex',
+  'lualatex_bibtex',
   'xelatex_bibtex',
   'pdflatex_biber',
   'pdflatex',
+  'lualatex',
   'xelatex',
   'bibtex',
   'latexmk',
+  'custom_chain',
   'custom',
 ]);
+
+const CustomCompileStepSchema = z.object({
+  tool: z.enum(['pdflatex', 'xelatex', 'lualatex', 'bibtex', 'biber', 'latexmk', 'shell']),
+  args: z.string().optional(),
+  label: z.string().optional(),
+});
+
+const CustomCompileChainSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  steps: z.array(CustomCompileStepSchema).min(1),
+});
 
 const DeadlineEntrySchema = z
   .object({
@@ -1616,13 +1631,15 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       inputSchema: {
         paper_id: z.string(),
         recipe: CompileRecipeSchema.optional(),
+        custom_chain_id: z.string().optional(),
         custom_command: z.string().optional(),
       },
       _meta: APP_ONLY,
     },
-    async ({ paper_id, recipe, custom_command }) => {
+    async ({ paper_id, recipe, custom_chain_id, custom_command }) => {
       const state = compiler.startCompile(paper_id, {
         recipe: recipe as CompileRecipeId | undefined,
+        customChainId: custom_chain_id,
         customCommand: custom_command,
       });
       return {
@@ -2291,6 +2308,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           translationProfileId: z.string().nullable().optional(),
           globalGlossary: GlossaryConfigSchema.optional(),
           skillBindings: SkillBindingsSchema.optional(),
+          customCompileChains: z.array(CustomCompileChainSchema).optional(),
         }),
       },
       _meta: APP_ONLY,

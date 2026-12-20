@@ -841,3 +841,157 @@ Centered callout line.
     fs.rmSync(projDir, { recursive: true, force: true });
   }
 });
+
+test('LuaLaTeX / DocumentMetadata auto-detection, global customCompileChains persistence, and multi-step custom_chain execution', async () => {
+  const dataDir = makeTempDir('pr-data-lualatex-');
+  const projDir = makeTempDir('pr-latex-acmart-');
+  try {
+    fs.writeFileSync(
+      path.join(projDir, 'sigconf.tex'),
+      `\\DocumentMetadata{pdfversion=2.0, pdfstandard=ua-2, testphase=latest, tagging=on, tagging-setup={math/setup=mathml-SE}, lang=en}
+\\documentclass[sigconf]{acmart}
+\\title{Accessible Web Systems}
+\\begin{document}
+\\maketitle
+\\section{Intro}
+Hello world.
+\\end{document}
+`,
+      'utf8',
+    );
+
+    const runInteractive = async (fn) => {
+      const child = spawn('node', [serverBundle, '--data-dir', dataDir], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdoutBuf = '';
+      let nextId = 1;
+      const pending = new Map();
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              const { resolve } = pending.get(msg.id);
+              pending.delete(msg.id);
+              resolve(msg);
+            }
+          } catch {}
+        }
+      });
+      const req = (method, params) => {
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timeout on ${method}`)), 10_000);
+          pending.set(id, {
+            resolve: (msg) => {
+              clearTimeout(timer);
+              resolve(msg);
+            },
+          });
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        });
+      };
+      try {
+        await req('initialize', {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'compile-chain-test', version: '1.0.0' },
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+        return await fn((name, args) => req('tools/call', { name, arguments: args }));
+      } finally {
+        try {
+          child.stdin.end();
+          child.kill();
+        } catch {}
+      }
+    };
+
+    const chainId = 'chain_test_node_2step';
+    let paperId = '';
+
+    await runInteractive(async (callTool) => {
+      // 1. Auto-detect lualatex_bibtex for acmart v2.22+ \DocumentMetadata
+      const imp = await callTool('app_import_latex_project', { project_dir: projDir });
+      const paper = imp.result.structuredContent.paper;
+      paperId = paper.paperId;
+      assert.equal(
+        paper.latex.compile.recipe,
+        'lualatex_bibtex',
+        'Projects with \\DocumentMetadata must default to lualatex_bibtex',
+      );
+
+      // 2. Save reusable global customCompileChains
+      const savedRes = await callTool('app_save_settings', {
+        settings: {
+          customCompileChains: [
+            {
+              id: chainId,
+              name: 'Two-Step Test Chain',
+              steps: [
+                { tool: 'shell', args: 'node -e "console.log(\'STEP1 {main_base}\')"' },
+                { tool: 'shell', args: 'node -e "console.log(\'STEP2 {main_noext}\')"' },
+              ],
+            },
+          ],
+        },
+      });
+      assert.equal(savedRes.result.structuredContent.settings.customCompileChains.length, 1);
+
+      // 3. Execute multi-step custom_chain and poll until done
+      const started = await callTool('app_start_compile', {
+        paper_id: paperId,
+        recipe: 'custom_chain',
+        custom_chain_id: chainId,
+      });
+      assert.equal(started.result.structuredContent.compileState.recipe, 'custom_chain');
+      assert.equal(started.result.structuredContent.compileState.customChainId, chainId);
+      assert.equal(started.result.structuredContent.compileState.stepTotal, 2);
+
+      let finalState = started.result.structuredContent.compileState;
+      for (let i = 0; i < 40 && finalState.running; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const st = await callTool('app_get_compile_status', { paper_id: paperId });
+        finalState = st.result.structuredContent.compileState;
+      }
+      assert.equal(finalState.running, false, 'Custom chain compile must complete');
+      assert.equal(finalState.ok, true, `Custom chain failed: ${finalState.logTail}`);
+      assert.equal(finalState.stepTotal, 2);
+      assert.ok(finalState.logTail.includes('STEP1 sigconf.tex'), 'Placeholder {main_base} must expand');
+      assert.ok(finalState.logTail.includes('STEP2 sigconf'), 'Placeholder {main_noext} must expand');
+    });
+
+    // 4. Verify persistence across MCP restart + lualatex_bibtex 4-step dispatch
+    await runInteractive(async (callTool) => {
+      const boot = await callTool('app_get_bootstrap', {});
+      const chains = boot.result.structuredContent.settings.customCompileChains;
+      assert.equal(chains.length, 1, 'customCompileChains must persist across restarts');
+      assert.equal(chains[0].id, chainId);
+
+      const loaded = await callTool('app_get_paper', { paper_id: paperId });
+      assert.equal(loaded.result.structuredContent.paper.latex.compile.recipe, 'custom_chain');
+      assert.equal(loaded.result.structuredContent.paper.latex.compile.customChainId, chainId);
+
+      const luaStart = await callTool('app_start_compile', {
+        paper_id: paperId,
+        recipe: 'lualatex_bibtex',
+      });
+      const luaState = luaStart.result.structuredContent.compileState;
+      assert.equal(luaState.recipe, 'lualatex_bibtex');
+      assert.equal(luaState.stepTotal, 4, 'lualatex_bibtex must run 4 passes (lualatex -> bibtex -> lualatex x2)');
+      await callTool('app_cancel_compile', { paper_id: paperId });
+    });
+
+    const paperJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'papers', paperId, 'paper.json'), 'utf8'));
+    assert.equal(paperJson.latex.compile.recipe, 'lualatex_bibtex');
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});

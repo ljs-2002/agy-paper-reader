@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1?style=flat-square" alt="Antigravity Plugin" />
-    <img src="https://img.shields.io/badge/version-0.2.0-10b981?style=flat-square" alt="Version 0.2.0" />
+    <img src="https://img.shields.io/badge/version-0.2.1-10b981?style=flat-square" alt="Version 0.2.1" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/python-3%20%2B%20PyMuPDF-3776ab?style=flat-square" alt="Python 3 + PyMuPDF" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
@@ -82,7 +82,7 @@
 - **Multi-File LaTeX Parser & Live Watcher**: Recursively expands `\input` / `\include` chapters, resolves `.bib` citations and `\graphicspath` figures, renders KaTeX math inline & display equations, and watches disk changes while tracking `zhStale` flags on modified paragraphs.
 - **Git-First Versioning & 4-Column Bilingual Diff**: Create Git tags (safely staging only `.tex`/`.bib` files) or non-Git local snapshots while caching Chinese translations per version; compare versions inline or side-by-side (`[Old EN | New EN | Old ZH | New ZH]`), and export color-marked revised `.tex` directories (`\pradd` / `\prdel`).
 - **Inline Multi-Variant AI Proposals & Persistent Undo/Redo**: Agent submits non-destructive proposals (`propose_revisions`) with candidate variants (`Scheme A / B / C`), synchronized Chinese translations, and cross-paragraph `ripple` hunks; accept/dismiss hunk-by-hunk with stale-hash protection and full disk-persisted Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
-- **Explicit-Recipe LaTeX Compilation**: One-click compile button with LaTeX Workshop-style recipe picker (`pdflatex -> bibtex -> pdflatex*2`, `xelatex -> bibtex -> xelatex*2`, `latexmk`, single-pass `pdflatex`/`xelatex`, `bibtex`, or custom command), live page count, structured error/warning log parser, aux cleanup, and cancel support.
+- **Explicit-Recipe LaTeX Compilation & Custom Chains**: One-click compile button with LaTeX Workshop-style recipe picker (`pdflatex -> bibtex -> pdflatex*2`, `lualatex -> bibtex -> lualatex*2` with automatic `\DocumentMetadata` / `acmart` detection, `xelatex -> bibtex -> xelatex*2`, `pdflatex -> biber -> pdflatex*2`, `latexmk`, single-pass `pdflatex`/`lualatex`/`xelatex`, `bibtex`, and **globally reusable multi-step Custom Compile Chains**), live page count, structured error/warning log parser, aux cleanup, and cancel support.
 
 ### Venue-Calibrated External Peer Review, Writing Skills & Linting *(New in v0.2.0)*
 - **Code Reviewer Sync & Split Translation/Review Channels**: Auto-syncs read-only API profiles from `code-reviewer` (`~/.gemini/config/plugin-data/code-reviewer/config.json`) alongside standalone Paper Reader profiles; independently configure fast translation (`agent_flash` / `external_api` / `agent_main`) vs. strong external review models.
@@ -133,7 +133,7 @@ flowchart LR
 
 ### Option 1: From Release Archive *(Recommended, Zero Build)*
 
-1. Download `paper-reader-v0.2.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases).
+1. Download `paper-reader-v0.2.1.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases).
 2. Extract the `paper-reader/` folder into Antigravity's global plugins directory on the host where the agent backend runs:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\paper-reader\`
    - **macOS / Linux**: `~/.gemini/config/plugins/paper-reader/`
@@ -172,7 +172,7 @@ npm run build   # Bundles dist/server.cjs & dist/ui.html and syncs to ~/.gemini/
 | **Import LaTeX Project** | In **Write Paper Mode** → `项目/导入` tab → enter local LaTeX directory → click `📝 导入 LaTeX 工程`, or say `"Import LaTeX project <dir> into Paper Reader"`. |
 | **Git Versions & 4-Column Diff** | Click `存版号` to save a Git tag (or snapshot) with cached Chinese translations; switch between `行内 Git` / `双栏对比` (`[Old EN \| New EN \| Old ZH \| New ZH]`), filter `仅看改动`, or export `标色.tex`. |
 | **Inline AI Revision Proposals** | Click `✨ 请 Agent 改此段` / `改本节` or hand off a review item. Compare candidate variants (`方案 A / B / C`) inline, click `✓ 接受写回` or `✕ 叉掉`, and use persistent `Ctrl+Z` / `Ctrl+Y` Undo/Redo. |
-| **One-Click LaTeX Compile** | Pick a compile recipe (`pdflatex+bib`, `xelatex+bib`, `latexmk`, custom) next to `▶ 编译`, view live page count (`📄 N 页`), inspect parsed errors/warnings, or clean aux files. |
+| **One-Click LaTeX Compile** | Pick a compile recipe (`pdflatex+bib`, `lualatex+bib`, `xelatex+bib`, `latexmk`) or manage reusable multi-step **Custom Compile Chains** next to `▶ 编译`, view live page count (`📄 N 页`), inspect parsed errors/warnings, or clean aux files. |
 | **Simulated Peer Review & PaperReview.ai** | Open right drawer → `⚖ 模拟审稿` → run venue-calibrated external LLM review, paste a **PaperReview.ai** token for background polling, or paste OpenReview comments; click `💡 附思路转交主对话修改` to revise directly. |
 | **Global Settings & Writing Skills** | Click `⚙ 设置` to open the centered modal for **API & Translation Channels**, **Writing Skills** (separate Main Agent vs. External Model checkboxes + search), **Glossary & Style Rules**, and **Highlight Tags**. |
 | **Local Static Linter** | Open right drawer → `🩺 体检` to scan for broken `\cite` / `\ref`, unreferenced figures/tables, `Fig.`/`Figure` drift, `TODO`/`??`, and glossary violations offline. |
@@ -201,7 +201,7 @@ npm test            # Run end-to-end MCP server & store test suite
 npm run pack        # Build, sync, and create release/paper-reader-v<version>.zip
 ```
 
-Tagging a release (`git tag v0.2.0 && git push origin v0.2.0`) triggers `.github/workflows/release.yml` to verify versions, typecheck, build, test, checksum, and publish the release zip automatically.
+Tagging a release (`git tag v0.2.1 && git push origin v0.2.1`) triggers `.github/workflows/release.yml` to verify versions, typecheck, build, test, checksum, and publish the release zip automatically.
 
 ---
 
