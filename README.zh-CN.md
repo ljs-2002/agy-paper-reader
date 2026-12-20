@@ -28,21 +28,44 @@
 
 ## 界面截图
 
+### ✍ 写论文模式 — 分章 LaTeX、内联多方案 AI 提案与模拟审稿
+
 <p align="center">
-  <img src="assets/screenshot-reader-light.png" alt="Paper Reader 完整双语阅读与审稿工作台（浅色主题）：中英对照、高清配图、多色高亮、内联问答卡片与右侧笔记面板" width="100%" />
+  <img src="assets/screenshot-write-light.png" alt="Paper Reader 写论文模式（浅色主题）：左侧分章 .tex 文件树、顶部 Git 版本与显式编译链和截止倒计时、正文内联多方案 AI 修改提案卡片、右侧 WWW 2026 模拟审稿与追踪抽屉" width="100%" />
 </p>
 
 <table>
   <tr>
-    <td width="40%" align="center">
+    <td width="54%" align="center">
+      <img src="assets/screenshot-diff-dark.png" alt="深色主题四栏中英对照 Git Diff：同步展示旧英文、新英文、旧中文、新中文差异" width="100%" />
+      <br />
+      <sub><strong>四栏中英 Git Diff（深色主题）</strong> — <code>[旧英 | 新英 | 旧中 | 新中]</code> 按版本缓存译文、支持「仅看改动」与导出标色 <code>.tex</code></sub>
+    </td>
+    <td width="46%" align="center">
+      <img src="assets/screenshot-settings-skills-light.png" alt="居中全局设置弹窗中的写作 Skills 绑定界面，支持搜索与主 Agent / 外部模型分开勾选" width="100%" />
+      <br />
+      <sub><strong>全局设置弹窗与写作 Skills 绑定</strong> — 支持关键词搜索，<strong>主 Agent（必注入）</strong>与<strong>外部模型（按需注入）</strong>独立勾选</sub>
+    </td>
+  </tr>
+</table>
+
+### 📖 读论文模式 — 双语 PDF 精读、跨节多高亮与双处同步问答
+
+<p align="center">
+  <img src="assets/screenshot-reader-light.png" alt="Paper Reader 读论文模式（浅色主题）：无写作干扰的清爽双语阅读区、多色高亮、可折叠内联问答卡片与右侧笔记面板" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="42%" align="center">
       <img src="assets/screenshot-sidebar-dark.png" alt="Paper Reader 侧边栏深色主题视图" width="100%" />
       <br />
-      <sub><strong>侧边栏 / 深色主题（<code>aux_pane</code>）</strong> — 自适应宿主主题与正文内联问答卡片</sub>
+      <sub><strong>侧边栏 / 深色主题（<code>aux_pane</code>）</strong> — 自适应宿主主题、紧凑双语堆叠布局与正文内联问答卡片</sub>
     </td>
-    <td width="60%" align="center">
-      <img src="assets/screenshot-reports-light.png" alt="Paper Reader 总结与审稿意见标签页" width="100%" />
+    <td width="58%" align="center">
+      <img src="assets/screenshot-reports-light.png" alt="Paper Reader 报告标签页：持久化审稿意见与精读笔记" width="100%" />
       <br />
-      <sub><strong>总结与审稿意见标签页</strong> — 基于全部高亮与问答一键生成的持久化报告</sub>
+      <sub><strong>报告标签页</strong> — 基于高亮、问答与审稿追踪一键生成的持久化审稿意见、精读笔记、Rebuttal 与修订日志</sub>
     </td>
   </tr>
 </table>
@@ -82,10 +105,13 @@
 ```mermaid
 flowchart LR
   PDF["本地学术 PDF"] -->|"scripts/extract_pdf.py (PyMuPDF + PIL)"| STORE["本地持久化数据 (~/.gemini/antigravity/plugin_data/paper-reader/)"]
-  STORE <-->|"MCP 工具 (dist/server.cjs)"| UI["MCP App 交互界面 (dist/ui.html)"]
-  UI -->|"app.sendMessage([paper-reader-ask / translate / report])"| AGY["Antigravity Agent (rules/AGENTS.md)"]
-  AGY -->|"reply_to_note / update_translations / save_paper_report"| STORE
-  STORE -->|"app_poll_updates (1.5s 自动同步)"| UI
+  TEX["分章 LaTeX 工程 + Git 仓库"] <-->|"分章解析 / 实时监听 / 四栏 Diff / 编译"| STORE
+  SKILLS["本地写作 Skills + Code Reviewer 配置"] -.->|"自动发现与免密只读同步"| UI["双模式 MCP App 界面 (dist/ui.html)"]
+  STORE <-->|"MCP 工具 (dist/server.cjs)"| UI
+  UI -->|"Channel 2 + 强制附带 required_skills"| AGY["Antigravity 主 Agent (rules/AGENTS.md)"]
+  AGY -->|"propose_revisions / reply_to_note / update_translations"| STORE
+  UI <-->|"可选外部模型审稿与翻译"| EXT["外部大模型 API & PaperReview.ai"]
+  STORE -->|"app_poll_updates (自动增量同步)"| UI
 ```
 
 ---
@@ -97,6 +123,7 @@ flowchart LR
   ```bash
   pip install pymupdf pillow
   ```
+- ***(可选，写论文模式)*** 本地 **TeX 发行版**（`TeX Live` / `MiKTeX` / `MacTeX`，含 `pdflatex` / `xelatex` / `bibtex` / `latexmk`）用于一键编译，以及 **Git** 用于 Git 优先版本管理（无 Git 时自动降级本地快照）。
 
 ---
 
@@ -137,15 +164,19 @@ npm run build   # 自动打包 dist/server.cjs 与 dist/ui.html 并同步到 ~/.
 
 ## 使用指南
 
-| 场景 | 操作方式 |
+| 模式 / 场景 | 操作方式 |
 | :--- | :--- |
-| **快速导入 PDF** | 打开 **Paper Reader** → `书库/导入` 标签页 → 输入本地 PDF 路径 → 点击 `⚡ 快速导入`，或对 Agent 说 `"Fast-import <路径> into Paper Reader"`。 |
-| **完整中英对照导入** | 对 Agent 说 `"Import <路径> into Paper Reader with full bilingual translation"`，或在导入页点击 `🌐 交由 Agent 完整中英对照导入`。 |
-| **划词高亮与多处归并** | 在正文或图注划词选择标签高亮；点击 `＋追加到笔记` 或卡片底部 `+ 追加高亮` 可把多处段落归并到同一条笔记。 |
-| **向 Agent 提问与回填** | 点击卡片 `🤖 发给 Agent`、`🤖 批量发未答` 或底部追问输入框；Agent 回复后自动同步显示在右侧面板与原文下方。 |
-| **折叠模型长回答** | 点击任意 `🤖 Agent` 气泡标题栏（`收起 ▲` / `展开 ▼`），或点击面板顶部 `↕ 折叠回答` 一键收起全部回答。 |
-| **按需渐进翻译** | 快速模式下点击未译段落旁的 `🌐 译此段`、`🌐 译本节` 或 `🌐 译摘要` 即可实时补全中文。 |
-| **生成最终审稿/精读报告** | 点击 `✨ 一键总结` 或进入 `总结` 标签页，一键生成并持久保存审稿意见或精读笔记。 |
+| **切换读/写论文模式** | 点击左上角 `📖 读论文`（PDF 精读与审稿）或 `✍ 写论文`（分章 LaTeX 协作、Diff、编译与模拟审稿）。 |
+| **导入分章 LaTeX 工程** | 在**写论文模式** → `项目/导入` 标签页输入本地 LaTeX 工程目录 → 点击 `📝 导入 LaTeX 工程`，或对 Agent 说 `"把 <目录> 导入 Paper Reader"`。 |
+| **存版号与四栏中英 Diff** | 点击顶部 `存版号` 创建 Git Tag（或本地快照）并缓存译文；切换 `行内 Git` / `双栏对比` 查看 `[旧英 \| 新英 \| 旧中 \| 新中]`，支持 `仅看改动` 与导出 `标色.tex`。 |
+| **内联多方案 AI 修改提案** | 点击段落/章节旁 `✨ 请 Agent 改此段` 或从审稿卡片转交修改；在正文下方对比 `方案 A / B / C`，逐块 `✓ 接受写回` 或 `✕ 叉掉`，支持跨重启 `Ctrl+Z` / `Ctrl+Y` 撤销重做。 |
+| **配方化一键编译** | 在顶部 `▶ 编译` 旁选择显式编译链（`pdflatex+bib`、`xelatex+bib`、`latexmk` 或自定义命令），实时回显页数（`📄 N 页`）、结构化报错日志与辅助文件清理。 |
+| **模拟审稿与 PaperReview.ai** | 打开右侧抽屉 → `⚖ 模拟审稿` → 发起目标顶会外部模型审稿、粘贴 **PaperReview.ai** Token 自动后台轮询或粘贴 OpenReview 意见；每条缺点可点 `💡 附思路转交主对话修改`。 |
+| **全局设置与写作 Skills** | 点击右上角 `⚙ 设置` 打开居中弹窗，统一配置 **API 与翻译通道**、**写作 Skills（主 Agent / 外部模型分开勾选 + 搜索）**、**术语与风格** 和 **高亮标签**。 |
+| **本地静态体检** | 打开右侧抽屉 → `🩺 体检`，离线排查缺失 `\cite` / `\ref`、未引用图表、`Fig.`/`Figure` 混用、`TODO`/`??` 与术语规范冲突。 |
+| **导入 PDF（快速/双语）** | 在**读论文模式** → `书库/导入` 输入 PDF 路径 → 点击 `⚡ 快速导入`（按需点 `🌐 译此段`）或 `🌐 交由 Agent 完整中英对照导入`。 |
+| **多高亮归并与双处同步问答** | 划词高亮并可用 `＋追加到笔记` 跨节归并多处引文；点击 `🤖 发给 Agent` 或 `🤖 批量发未答`，回答同步回填右侧面板与原文下方可折叠卡片。 |
+| **生成报告 / Rebuttal / 修订日志** | 点击 `✨ 一键总结`、`导 Rebuttal` 或 `导修订日志`，在 `报告` 标签页持久保存并编辑 Markdown 报告。 |
 
 ---
 
@@ -153,7 +184,8 @@ npm run build   # 自动打包 dist/server.cjs 与 dist/ui.html 并同步到 ~/.
 
 | 存储路径 | 内容 | 是否随插件打包分享 |
 | :--- | :--- | :---: |
-| `~/.gemini/antigravity/plugin_data/paper-reader/` | `settings.json`（自定义标签与偏好）、`papers/<id>/paper.json`、`notes.json`、`figures/*.png` | 永不 |
+| `~/.gemini/antigravity/plugin_data/paper-reader/` | `settings.json`（全局 API Profile、写作 Skills 绑定、全局术语风格与高亮标签）、`papers/<id>/paper.json`、`notes.json`、`proposals.json`、`reviews.json`、`edit_history.json`、`reports/`、`zh-cache/`、`snapshots/`、`figures/*.png` | 永不 |
+| `~/.gemini/config/plugin-data/code-reviewer/config.json` | 可选的只读外部模型配置同步来源（密钥仅保存在本地并在界面脱敏展示） | 永不 |
 | `~/.gemini/config/plugins/paper-reader/` | 纯净无状态的插件运行产物、规则、技能与提取脚本 | 可安全打包分发 |
 
 ---

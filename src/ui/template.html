@@ -94,7 +94,10 @@
     padding: 0 10px;
     gap: 6px;
     z-index: 110;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
+  .topbar::-webkit-scrollbar { display: none; }
   .subbar {
     position: fixed;
     top: var(--topbar-h); left: 0; right: 0;
@@ -118,11 +121,18 @@
     flex-shrink: 0;
   }
 
-  .topbar-left, .topbar-right {
+  .topbar-left {
     display: flex;
     align-items: center;
     gap: 5px;
     min-width: 0;
+    flex: 1 1 auto;
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
   }
   .icon-btn {
     border: 1px solid var(--border);
@@ -148,6 +158,8 @@
 
   .paper-select, .ver-select {
     max-width: 210px;
+    min-width: 84px;
+    flex: 0 1 210px;
     height: 29px;
     border: 1px solid var(--border);
     background: var(--surface);
@@ -157,7 +169,7 @@
     font-weight: 600;
     text-overflow: ellipsis;
   }
-  .ver-select { max-width: 175px; height: 27px; font-weight: 500; }
+  .ver-select { max-width: 175px; flex: 0 1 175px; height: 27px; font-weight: 500; }
 
   .seg {
     display: inline-flex;
@@ -845,7 +857,7 @@
   .note-textarea { width: 100%; min-height: 52px; border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 6px 8px; font-size: 12.5px; resize: vertical; }
   .note-card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; margin-top: 6px; }
 
-  .status-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
+  .status-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; font-weight: 600; white-space: nowrap; flex-shrink: 0; }
   .st-draft { background: var(--surface-subtle); color: var(--text-soft); }
   .st-pending { background: var(--tag-amber-bg); color: var(--tag-amber-fg); }
   .st-answered { background: var(--tag-green-bg); color: var(--tag-green-fg); }
@@ -1157,6 +1169,11 @@
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
   @media (max-width: 900px) {
+    .topbar { padding: 0 8px; gap: 4px; }
+    .topbar-left, .topbar-right { gap: 4px; }
+    .paper-select { max-width: 132px; flex-basis: 132px; }
+    .icon-btn { padding: 0 6px; font-size: 11.5px; }
+    .seg button { padding: 0 6px; font-size: 11.5px; }
     .toc-pane { transform: translateX(-100%); }
     body.toc-mobile-open .toc-pane { transform: translateX(0); }
     .main-pane { margin-left: 0; padding: 14px 10px 72px; }

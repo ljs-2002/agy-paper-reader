@@ -28,21 +28,44 @@
 
 ## Screenshots
 
+### ✍ Write Paper Mode — Multi-File LaTeX, Inline AI Proposals & Simulated Peer Review
+
 <p align="center">
-  <img src="assets/screenshot-reader-light.png" alt="Paper Reader full bilingual workspace (light theme): side-by-side reader, cropped figures, multi-highlights, inline Q&A, and right Notes Drawer" width="100%" />
+  <img src="assets/screenshot-write-light.png" alt="Paper Reader Write Paper Mode (light theme): multi-file LaTeX chapter tree, Git version & compile bar with deadline countdown, inline multi-variant AI revision proposal card, and right-side WWW 2026 simulated peer review drawer" width="100%" />
 </p>
 
 <table>
   <tr>
-    <td width="40%" align="center">
+    <td width="54%" align="center">
+      <img src="assets/screenshot-diff-dark.png" alt="4-column bilingual Git diff in dark theme showing Old EN, New EN, Old ZH, and New ZH side-by-side" width="100%" />
+      <br />
+      <sub><strong>4-Column Bilingual Git Diff (Dark Theme)</strong> — <code>[Old EN | New EN | Old ZH | New ZH]</code> with per-version Chinese cache, Changed-Only filter &amp; color-marked <code>.tex</code> export</sub>
+    </td>
+    <td width="46%" align="center">
+      <img src="assets/screenshot-settings-skills-light.png" alt="Unified Global Settings modal showing searchable Writing Skills binding with separate Main Agent and External Model checkboxes" width="100%" />
+      <br />
+      <sub><strong>Unified Settings Modal &amp; Writing Skills</strong> — searchable local skills with separate <strong>Main Agent (Mandatory)</strong> vs. <strong>External Model (Opt-In)</strong> binding</sub>
+    </td>
+  </tr>
+</table>
+
+### 📖 Read Paper Mode — Bilingual PDF Reading, Multi-Highlight & Dual-Place Agent Q&A
+
+<p align="center">
+  <img src="assets/screenshot-reader-light.png" alt="Paper Reader Read Paper Mode (light theme): distraction-free bilingual PDF reader, multi-highlight annotations, collapsible inline Q&A cards, and right Notes Drawer" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="42%" align="center">
       <img src="assets/screenshot-sidebar-dark.png" alt="Paper Reader side-pane view (dark theme)" width="100%" />
       <br />
-      <sub><strong>Sidebar / Dark Theme (<code>aux_pane</code>)</strong> — adaptive host theming with inline Q&amp;A cards</sub>
+      <sub><strong>Side Pane / Dark Theme (<code>aux_pane</code>)</strong> — adaptive host theming with stacked bilingual layout &amp; inline Q&amp;A cards</sub>
     </td>
-    <td width="60%" align="center">
+    <td width="58%" align="center">
       <img src="assets/screenshot-reports-light.png" alt="Paper Reader Reports tab: synthesized Peer Review and Reading Notes" width="100%" />
       <br />
-      <sub><strong>Reports Tab</strong> — persistent one-click Peer Reviews &amp; Reading Notes synthesized from your annotations</sub>
+      <sub><strong>Reports Tab</strong> — persistent one-click Peer Reviews, Reading Notes, Rebuttals &amp; Changelogs</sub>
     </td>
   </tr>
 </table>
@@ -83,11 +106,14 @@
 
 ```mermaid
 flowchart LR
-  PDF["Local Academic PDF"] -->|"scripts/extract_pdf.py (PyMuPDF + PIL)"| STORE["Local JSON & Figures (~/.gemini/antigravity/plugin_data/paper-reader/)"]
-  STORE <-->|"MCP Tools (dist/server.cjs)"| UI["MCP App Workspace (dist/ui.html)"]
-  UI -->|"app.sendMessage([paper-reader-ask / translate / report])"| AGY["Antigravity Agent (rules/AGENTS.md)"]
-  AGY -->|"reply_to_note / update_translations / save_paper_report"| STORE
-  STORE -->|"app_poll_updates (1.5s live sync)"| UI
+  PDF["Local Academic PDF"] -->|"scripts/extract_pdf.py (PyMuPDF + PIL)"| STORE["Local Store (~/.gemini/antigravity/plugin_data/paper-reader/)"]
+  TEX["Multi-File LaTeX + Git Repo"] <-->|"Parser / Watcher / Diff / Compiler"| STORE
+  SKILLS["Local Writing Skills + Code Reviewer Profiles"] -.->|"Auto-Discovery & Read-Only Sync"| UI["Dual-Mode MCP App UI (dist/ui.html)"]
+  STORE <-->|"MCP Tools (dist/server.cjs)"| UI
+  UI -->|"Channel 2 + Bound required_skills"| AGY["Antigravity Agent (rules/AGENTS.md)"]
+  AGY -->|"propose_revisions / reply_to_note / update_translations"| STORE
+  UI <-->|"Optional External Review & Translation"| EXT["External LLM APIs & PaperReview.ai"]
+  STORE -->|"app_poll_updates (live sync)"| UI
 ```
 
 ---
@@ -99,6 +125,7 @@ flowchart LR
   ```bash
   pip install pymupdf pillow
   ```
+- ***(Optional, Write Mode)*** **TeX distribution** (`TeX Live` / `MiKTeX` / `MacTeX` with `pdflatex` / `xelatex` / `bibtex` / `latexmk`) for one-click PDF compilation, and **Git** for Git-first versioning (automatically falls back to local snapshots if Git is unavailable).
 
 ---
 
@@ -139,15 +166,19 @@ npm run build   # Bundles dist/server.cjs & dist/ui.html and syncs to ~/.gemini/
 
 ## Usage
 
-| Action | How to Use |
+| Mode / Action | How to Use |
 | :--- | :--- |
-| **Fast Import PDF** | Open **Paper Reader** → `书库/导入` tab → paste local PDF path → click `⚡ 快速导入`, or say `"Fast-import <path> into Paper Reader"`. |
-| **Full Bilingual Import** | Say `"Import <path> into Paper Reader with full bilingual translation"`, or click `🌐 交由 Agent 完整中英对照导入`. |
-| **Highlight & Multi-Quote** | Select text to pick a tag color; use `＋追加到笔记` or `+ 追加高亮` on any card to attach multiple passages across sections to one question. |
-| **Ask Agent & Sync Back** | Click `🤖 发给 Agent` on a card, `🤖 批量发未答` for all pending doubts, or follow up inline. Answers auto-sync below the passage & in the drawer. |
-| **Collapse Long Replies** | Click any `🤖 Agent` message header (`收起 ▲` / `展开 ▼`) or `↕ 折叠回答` in the drawer toolbar. |
-| **Progressive Translation** | Click `🌐 译此段` / `🌐 译本节` / `🌐 译摘要` on untranslated blocks in Fast Mode. |
-| **Generate Review / Notes** | Click `✨ 一键总结` in the Notes Drawer or open the `总结` tab to generate a persistent Peer Review or Reading Notes report. |
+| **Switch Read / Write Mode** | Toggle `📖 读论文` (PDF reading & reviewing) or `✍ 写论文` (multi-file LaTeX authoring & revision) in the top-left bar. |
+| **Import LaTeX Project** | In **Write Paper Mode** → `项目/导入` tab → enter local LaTeX directory → click `📝 导入 LaTeX 工程`, or say `"Import LaTeX project <dir> into Paper Reader"`. |
+| **Git Versions & 4-Column Diff** | Click `存版号` to save a Git tag (or snapshot) with cached Chinese translations; switch between `行内 Git` / `双栏对比` (`[Old EN \| New EN \| Old ZH \| New ZH]`), filter `仅看改动`, or export `标色.tex`. |
+| **Inline AI Revision Proposals** | Click `✨ 请 Agent 改此段` / `改本节` or hand off a review item. Compare candidate variants (`方案 A / B / C`) inline, click `✓ 接受写回` or `✕ 叉掉`, and use persistent `Ctrl+Z` / `Ctrl+Y` Undo/Redo. |
+| **One-Click LaTeX Compile** | Pick a compile recipe (`pdflatex+bib`, `xelatex+bib`, `latexmk`, custom) next to `▶ 编译`, view live page count (`📄 N 页`), inspect parsed errors/warnings, or clean aux files. |
+| **Simulated Peer Review & PaperReview.ai** | Open right drawer → `⚖ 模拟审稿` → run venue-calibrated external LLM review, paste a **PaperReview.ai** token for background polling, or paste OpenReview comments; click `💡 附思路转交主对话修改` to revise directly. |
+| **Global Settings & Writing Skills** | Click `⚙ 设置` to open the centered modal for **API & Translation Channels**, **Writing Skills** (separate Main Agent vs. External Model checkboxes + search), **Glossary & Style Rules**, and **Highlight Tags**. |
+| **Local Static Linter** | Open right drawer → `🩺 体检` to scan for broken `\cite` / `\ref`, unreferenced figures/tables, `Fig.`/`Figure` drift, `TODO`/`??`, and glossary violations offline. |
+| **Import PDF (Fast / Bilingual)** | In **Read Paper Mode** → `书库/导入` tab → paste local PDF path → click `⚡ 快速导入` or `🌐 交由 Agent 完整中英对照导入`. |
+| **Multi-Highlight & Dual-Place Q&A** | Select text to highlight; use `＋追加到笔记` to attach multiple quotes across sections; click `🤖 发给 Agent` or `🤖 批量发未答` for dual-place write-back. |
+| **Reports / Rebuttal / Changelog** | Click `✨ 一键总结` or `导 Rebuttal` / `导修订日志` to synthesize persistent markdown reports in the `报告` tab. |
 
 ---
 
@@ -155,7 +186,8 @@ npm run build   # Bundles dist/server.cjs & dist/ui.html and syncs to ~/.gemini/
 
 | Location | Contents | Shared / Committed? |
 | :--- | :--- | :---: |
-| `~/.gemini/antigravity/plugin_data/paper-reader/` | `settings.json` (custom tags & preferences), `papers/<id>/paper.json`, `notes.json`, `figures/*.png` | Never |
+| `~/.gemini/antigravity/plugin_data/paper-reader/` | `settings.json` (global API profiles, Writing Skills bindings, global glossary, highlight tags), `papers/<id>/paper.json`, `notes.json`, `proposals.json`, `reviews.json`, `edit_history.json`, `reports/`, `zh-cache/`, `snapshots/`, `figures/*.png` | Never |
+| `~/.gemini/config/plugin-data/code-reviewer/config.json` | Optional read-only profile sync for external review/translation APIs (secrets stay local and are masked in UI) | Never |
 | `~/.gemini/config/plugins/paper-reader/` | Stateless plugin binaries, rules, skill, and extractor script only | Safe to distribute |
 
 ---
