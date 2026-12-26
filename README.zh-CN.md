@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1?style=flat-square" alt="Antigravity Plugin" />
-    <img src="https://img.shields.io/badge/version-0.2.1-10b981?style=flat-square" alt="Version 0.2.1" />
+    <img src="https://img.shields.io/badge/version-0.2.2-10b981?style=flat-square" alt="Version 0.2.2" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/python-3%20%2B%20PyMuPDF-3776ab?style=flat-square" alt="Python 3 + PyMuPDF" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
@@ -131,7 +131,7 @@ flowchart LR
 
 ### 方式一：下载 Release 压缩包 *（推荐，免编译）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.2.1.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases) 下载 `paper-reader-v0.2.2.zip`。
 2. 将压缩包内的 `paper-reader/` 文件夹解压到 Antigravity 全局插件目录（需安装在 Agent 后端所在主机）：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\paper-reader\`
    - **macOS / Linux**：`~/.gemini/config/plugins/paper-reader/`
@@ -199,7 +199,7 @@ npm test            # 运行 MCP 服务与存储端到端测试
 npm run pack        # 构建、同步并生成 release/paper-reader-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v0.2.1 && git push origin v0.2.1`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
+推送版本标签（例如 `git tag v0.2.2 && git push origin v0.2.2`）将自动触发 `.github/workflows/release.yml`，完成版本校验、构建、测试、SHA-256 校验与 GitHub Release 自动发布。
 
 ---
 

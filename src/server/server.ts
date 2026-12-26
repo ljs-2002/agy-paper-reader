@@ -4,7 +4,7 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { PaperReaderStore, canonicalizePath, resolveDataDir, resolvePluginRoot } from '../shared/store.js';
+import { PaperReaderStore, canonicalizePath, isPathInsideDir, resolveDataDir, resolvePluginRoot } from '../shared/store.js';
 import {
   ApiProtocol,
   CompileRecipeId,
@@ -14,6 +14,7 @@ import {
   ProjectGlossary,
   ProposalBatch,
   ProposalHunk,
+  ProposalOperation,
   ProposalVariant,
   ProxyMode,
   ReaderSettings,
@@ -21,6 +22,7 @@ import {
   ReviewDisposition,
   ReviewTemplate,
   SkillBindingsConfig,
+  isBlockTranslatable,
 } from '../shared/types.js';
 import { LatexCompileManager } from './latexCompiler.js';
 import { runLatexStaticLint } from './latexLinter.js';
@@ -105,6 +107,15 @@ const PaperInputSchema = z.object({
   titleZh: z.string().optional(),
   authors: z.string().optional(),
   venue: z.string().optional(),
+  keywords: z.array(z.string()).optional(),
+  ccsConcepts: z
+    .array(
+      z.object({
+        significance: z.string().optional(),
+        desc: z.string(),
+      }),
+    )
+    .optional(),
   abstractEn: z.string().optional(),
   abstractZh: z.string().optional(),
   sourcePdfPath: z.string().optional(),
@@ -273,6 +284,159 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     const paper = store.mergeReparsedLatexPaper(parsed.document.paperId, parsed.document);
     workspace.ensureWatching(paper.paperId);
     return { paper, parsed };
+  }
+
+  function resolvePaperForAgent(
+    paperId?: string,
+    projectDir?: string,
+  ): {
+    paper: PaperDocument | null;
+    candidates?: Array<{ paperId: string; titleEn: string; projectDir?: string }>;
+  } {
+    if (paperId) {
+      return { paper: store.getPaper(paperId) };
+    }
+    const allLatex = store.listPapers().filter((p) => p.sourceType === 'latex');
+    if (projectDir) {
+      const targetCanon = canonicalizePath(projectDir);
+      const targetCmp = process.platform === 'win32' ? targetCanon.toLowerCase() : targetCanon;
+      const matches = allLatex.filter((p) => {
+        if (!p.projectDir) return false;
+        const projCanon = canonicalizePath(p.projectDir);
+        const projCmp = process.platform === 'win32' ? projCanon.toLowerCase() : projCanon;
+        return projCmp === targetCmp || isPathInsideDir(targetCanon, projCanon) || isPathInsideDir(projCanon, targetCanon);
+      });
+      if (matches.length > 0) {
+        return { paper: store.getPaper(matches[0].paperId) };
+      }
+      return {
+        paper: null,
+        candidates: allLatex.slice(0, 8).map((p) => ({
+          paperId: p.paperId,
+          titleEn: p.titleEn,
+          projectDir: p.projectDir,
+        })),
+      };
+    }
+    if (allLatex.length > 0) {
+      return { paper: store.getPaper(allLatex[0].paperId) };
+    }
+    return { paper: null, candidates: [] };
+  }
+
+  function mergeGlossariesForAgent(globalG?: ProjectGlossary, paperG?: ProjectGlossary): ProjectGlossary | undefined {
+    const mergedRules = [...(globalG?.rules || [])];
+    const indexByTerm = new Map<string, number>();
+    mergedRules.forEach((r, idx) => indexByTerm.set(r.term.trim().toLowerCase(), idx));
+    for (const r of paperG?.rules || []) {
+      const key = r.term.trim().toLowerCase();
+      if (indexByTerm.has(key)) {
+        mergedRules[indexByTerm.get(key)!] = r;
+      } else {
+        indexByTerm.set(key, mergedRules.length);
+        mergedRules.push(r);
+      }
+    }
+    const styleParts = [globalG?.styleNotes?.trim(), paperG?.styleNotes?.trim()].filter(Boolean) as string[];
+    if (mergedRules.length === 0 && styleParts.length === 0) return undefined;
+    return {
+      rules: mergedRules,
+      styleNotes: styleParts.join('\n'),
+    };
+  }
+
+  function buildLatexEditForProposalHunk(
+    paper: PaperDocument,
+    hunk: ProposalHunk,
+  ): { ok: true; edit: LatexEditSpec } | { ok: false; error: string } {
+    const op: ProposalOperation = hunk.operation || 'replace';
+    if (op === 'insert_in_section') {
+      const sec = paper.sections.find((s) => s.id === hunk.sectionId);
+      if (!sec) {
+        return { ok: false, error: `Cannot locate target section ${hunk.sectionId || '(missing)'}` };
+      }
+      const lastBlk = sec.blocks.length > 0 ? sec.blocks[sec.blocks.length - 1] : null;
+      const insertedTex = hunk.proposedTex.trim();
+      if (!insertedTex) {
+        return { ok: false, error: 'Proposed inserted LaTeX is empty' };
+      }
+      if (lastBlk && lastBlk.rawTex) {
+        const fileRelPath = lastBlk.sourceSpan?.fileRelPath || hunk.fileRelPath || sec.sourceFile || paper.latex?.mainTexRelPath;
+        if (!fileRelPath) return { ok: false, error: `Cannot locate .tex file for section ${sec.id}` };
+        return {
+          ok: true,
+          edit: {
+            fileRelPath,
+            blockId: lastBlk.id,
+            expectedBeforeRawTex: lastBlk.rawTex,
+            newRawTex: `${lastBlk.rawTex}\n\n${insertedTex}`,
+            afterZh: hunk.proposedZh,
+            insertedTex,
+            targetSectionId: sec.id,
+          },
+        };
+      }
+      if (sec.rawHeadingTex) {
+        const fileRelPath = hunk.fileRelPath || sec.sourceFile || paper.latex?.mainTexRelPath;
+        if (!fileRelPath) return { ok: false, error: `Cannot locate .tex file for section ${sec.id}` };
+        return {
+          ok: true,
+          edit: {
+            fileRelPath,
+            expectedBeforeRawTex: sec.rawHeadingTex,
+            newRawTex: `${sec.rawHeadingTex}\n\n${insertedTex}`,
+            afterZh: hunk.proposedZh,
+            insertedTex,
+            targetSectionId: sec.id,
+          },
+        };
+      }
+      return { ok: false, error: `Section ${sec.id} has no heading or block anchor to insert into` };
+    }
+
+    if (op === 'insert_after') {
+      const loc = findBlockLocation(paper, hunk.blockId);
+      if (!loc || !loc.block.rawTex) {
+        return { ok: false, error: `Cannot locate anchor block ${hunk.blockId} for insert_after` };
+      }
+      const fileRelPath = loc.block.sourceSpan?.fileRelPath || hunk.fileRelPath || loc.section.sourceFile;
+      if (!fileRelPath) {
+        return { ok: false, error: `Cannot locate .tex file for block ${hunk.blockId}` };
+      }
+      const insertedTex = hunk.proposedTex.trim();
+      if (!insertedTex) {
+        return { ok: false, error: 'Proposed inserted LaTeX is empty' };
+      }
+      return {
+        ok: true,
+        edit: {
+          fileRelPath,
+          blockId: loc.block.id,
+          expectedBeforeRawTex: loc.block.rawTex,
+          newRawTex: `${loc.block.rawTex}\n\n${insertedTex}`,
+          afterZh: hunk.proposedZh,
+          insertedTex,
+          targetSectionId: loc.section.id,
+        },
+      };
+    }
+
+    const loc = findBlockLocation(paper, hunk.blockId);
+    const fileRelPath = hunk.fileRelPath || loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile;
+    const expectedBefore = hunk.originalTex || loc?.block.rawTex || '';
+    if (!fileRelPath) {
+      return { ok: false, error: `Cannot locate .tex file for block ${hunk.blockId}` };
+    }
+    return {
+      ok: true,
+      edit: {
+        fileRelPath,
+        blockId: hunk.blockId,
+        expectedBeforeRawTex: expectedBefore,
+        newRawTex: hunk.proposedTex,
+        afterZh: hunk.proposedZh,
+      },
+    };
   }
 
   // 1. UI HTML resource
@@ -479,7 +643,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     {
       title: 'Propose Inline Paper Revisions (Single or Multi-Variant)',
       description:
-        'Submit reviewable inline revision proposals (1 or more candidate variants, supporting both primary edits and ripple/consistency edits across paragraphs or chapters) to Paper Reader. ALWAYS include synchronized proposed_zh when updating bilingual papers so accepting updates both EN .tex and ZH immediately.',
+        'Submit reviewable inline revision proposals (1 or more candidate variants, supporting replace, insert_after, and insert_in_section for drafting empty sections, plus ripple/consistency edits across chapters) to Paper Reader. ALWAYS include synchronized proposed_zh when updating bilingual papers so accepting updates both EN .tex and ZH immediately.',
       inputSchema: {
         paper_id: z.string(),
         title: z.string().describe('Short summary of this revision batch'),
@@ -501,15 +665,17 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
                 .array(
                   z.object({
                     id: z.string().optional(),
-                    block_id: z.string().describe('Target ContentBlock ID in Paper Reader'),
+                    operation: z.enum(['replace', 'insert_after', 'insert_in_section']).optional().default('replace'),
+                    block_id: z.string().optional().describe('Target ContentBlock ID (required for replace and insert_after)'),
+                    section_id: z.string().optional().describe('Target Section ID (required when operation is insert_in_section)'),
                     role: z.enum(['primary', 'ripple']).optional().default('primary'),
                     reason: z.string().optional().describe('Why this block is changed (especially for ripple edits)'),
                     original_tex: z.string().optional().describe('Optional original raw LaTeX (auto-filled from current block if omitted)'),
-                    proposed_tex: z.string().describe('Complete proposed replacement raw LaTeX for this block'),
+                    proposed_tex: z.string().describe('Complete proposed replacement or inserted raw LaTeX'),
                     proposed_zh: z
                       .string()
                       .optional()
-                      .describe('Synchronized Chinese translation for the revised block'),
+                      .describe('Synchronized Chinese translation for the revised or inserted paragraph(s)'),
                   }),
                 )
                 .min(1),
@@ -531,14 +697,55 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       const normalizedVariants: ProposalVariant[] = variants.map((v, vIdx) => {
         const varId = v.id || `var_${vIdx + 1}`;
         const hunks: ProposalHunk[] = v.hunks.map((h, hIdx) => {
-          const loc = findBlockLocation(paper, h.block_id);
-          if (!loc) missingBlockIds.push(h.block_id);
+          const op: ProposalOperation = h.operation || 'replace';
+          const hunkId = h.id || `hunk_${vIdx + 1}_${hIdx + 1}_${Math.random().toString(36).slice(2, 5)}`;
+          if (op === 'insert_in_section') {
+            const sec = paper.sections.find((s) => s.id === h.section_id);
+            if (!sec) missingBlockIds.push(`section:${h.section_id || '(missing)'}`);
+            return {
+              id: hunkId,
+              operation: 'insert_in_section',
+              blockId: h.block_id || (sec ? `section:${sec.id}` : 'section:unknown'),
+              sectionId: sec?.id || h.section_id,
+              fileRelPath: sec?.sourceFile || paper.latex?.mainTexRelPath,
+              role: h.role || 'primary',
+              reason: h.reason,
+              originalTex: '',
+              proposedTex: h.proposed_tex,
+              originalEn: '',
+              proposedEn: cleanLatexToReadable(h.proposed_tex),
+              proposedZh: h.proposed_zh?.trim() || undefined,
+              status: 'pending',
+            };
+          }
+          if (op === 'insert_after') {
+            const loc = h.block_id ? findBlockLocation(paper, h.block_id) : null;
+            if (!loc) missingBlockIds.push(h.block_id || '(missing)');
+            return {
+              id: hunkId,
+              operation: 'insert_after',
+              blockId: h.block_id || '',
+              sectionId: loc?.section.id || h.section_id,
+              fileRelPath: loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile,
+              role: h.role || 'primary',
+              reason: h.reason,
+              originalTex: '',
+              proposedTex: h.proposed_tex,
+              originalEn: '',
+              proposedEn: cleanLatexToReadable(h.proposed_tex),
+              proposedZh: h.proposed_zh?.trim() || undefined,
+              status: 'pending',
+            };
+          }
+          const loc = h.block_id ? findBlockLocation(paper, h.block_id) : null;
+          if (!loc) missingBlockIds.push(h.block_id || '(missing)');
           const origTex = h.original_tex ?? loc?.block.rawTex ?? loc?.block.en ?? '';
           const origEn = loc?.block.en ?? cleanLatexToReadable(origTex);
           const propEn = cleanLatexToReadable(h.proposed_tex);
           return {
-            id: h.id || `hunk_${vIdx + 1}_${hIdx + 1}_${Math.random().toString(36).slice(2, 5)}`,
-            blockId: h.block_id,
+            id: hunkId,
+            operation: 'replace',
+            blockId: h.block_id || '',
             sectionId: loc?.section.id,
             fileRelPath: loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile,
             role: h.role || 'primary',
@@ -696,9 +903,13 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     {
       title: 'Get Paper Context',
       description:
-        'Read structured English/Chinese text (and raw LaTeX source + project glossary when available) for a paper, optionally filtered by section_id, chapter_file, or block_ids.',
+        'Read structured English/Chinese text (and raw LaTeX source, merged glossary, and lightweight boundAgentSkills references) for a paper. Omit paper_id and pass project_dir to auto-locate an imported LaTeX project in the current workspace.',
       inputSchema: {
-        paper_id: z.string(),
+        paper_id: z.string().optional().describe('Optional Paper Reader paper_id'),
+        project_dir: z
+          .string()
+          .optional()
+          .describe('Optional local LaTeX project directory (or workspace root) to auto-locate an imported Paper Reader project when paper_id is omitted'),
         section_id: z.string().optional(),
         chapter_file: z.string().optional().describe('Optional relative .tex chapter file path filter'),
         block_ids: z.array(z.string()).optional(),
@@ -706,14 +917,35 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
         include_raw_tex: z.boolean().optional().default(true),
       },
     },
-    async ({ paper_id, section_id, chapter_file, block_ids, include_notes, include_raw_tex }) => {
-      const paper = store.getPaper(paper_id);
+    async ({ paper_id, project_dir, section_id, chapter_file, block_ids, include_notes, include_raw_tex }) => {
+      const resolved = resolvePaperForAgent(paper_id, project_dir);
+      const paper = resolved.paper;
       if (!paper) {
         return {
-          isError: true,
-          content: [{ type: 'text', text: `Paper not found: ${paper_id}` }],
+          isError: Boolean(paper_id),
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  found: false,
+                  message: paper_id
+                    ? `Paper not found: ${paper_id}`
+                    : project_dir
+                      ? `No imported Paper Reader LaTeX project matches "${project_dir}".`
+                      : 'No imported LaTeX papers found in Paper Reader.',
+                  candidates: resolved.candidates || [],
+                },
+                null,
+                2,
+              ),
+            },
+          ],
         };
       }
+      const settings = store.getSettings();
+      const boundAgentSkills = settings.skillBindings?.agentSkills || [];
+      const mergedGlossary = mergeGlossariesForAgent(settings.globalGlossary, paper.glossary);
       const blockSet = block_ids ? new Set(block_ids) : null;
       const normChapter = chapter_file ? chapter_file.replace(/\\/g, '/') : null;
       const filteredSections = paper.sections
@@ -723,11 +955,14 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           blocks: s.blocks
             .filter((b) => !normChapter || (b.sourceSpan?.fileRelPath || s.sourceFile) === normChapter)
             .filter((b) => !blockSet || blockSet.has(b.id))
-            .map((b) => (include_raw_tex ? b : { ...b, rawTex: undefined })),
+            .map((b) => {
+              const base = include_raw_tex ? b : { ...b, rawTex: undefined };
+              return isBlockTranslatable(b) ? base : { ...base, skipTranslation: true };
+            }),
         }))
         .filter((s) => (!blockSet && !normChapter) || s.blocks.length > 0);
 
-      const notesFile = include_notes ? store.getNotesFile(paper_id) : null;
+      const notesFile = include_notes ? store.getNotesFile(paper.paperId) : null;
 
       return {
         content: [
@@ -746,7 +981,8 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
                       chapterFiles: paper.latex.chapterFiles,
                     }
                   : undefined,
-                glossary: paper.glossary,
+                boundAgentSkills,
+                glossary: mergedGlossary,
                 abstractEn: !section_id && !blockSet && !normChapter ? paper.abstractEn : undefined,
                 abstractZh: !section_id && !blockSet && !normChapter ? paper.abstractZh : undefined,
                 sections: filteredSections,
@@ -1322,25 +1558,16 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
 
       let updatedPaper = paper;
       if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
-        const loc = findBlockLocation(paper, hunk.blockId);
-        const fileRelPath = hunk.fileRelPath || loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile;
-        const expectedBefore = hunk.originalTex || loc?.block.rawTex || '';
-        if (!fileRelPath) {
-          return { isError: true, content: [{ type: 'text', text: `Cannot locate .tex file for block ${hunk.blockId}` }] };
+        const built = buildLatexEditForProposalHunk(paper, hunk);
+        if (!built.ok) {
+          return { isError: true, content: [{ type: 'text', text: built.error }] };
         }
+        const isInsert = hunk.operation === 'insert_in_section' || hunk.operation === 'insert_after';
         const applied = await workspace.applyLatexEdits(
           paper_id,
-          [
-            {
-              fileRelPath,
-              blockId: hunk.blockId,
-              expectedBeforeRawTex: expectedBefore,
-              newRawTex: hunk.proposedTex,
-              afterZh: hunk.proposedZh,
-            },
-          ],
+          [built.edit],
           {
-            summary: `接受提案：${batch.title}${hunk.reason ? ` (${hunk.reason})` : ''}`,
+            summary: `${isInsert ? '接受新增' : '接受提案'}：${batch.title}${hunk.reason ? ` (${hunk.reason})` : ''}`,
             source: 'proposal',
             proposalBatchId: batch.id,
             proposalVariantId: variant.id,
@@ -1421,18 +1648,11 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
         const edits: LatexEditSpec[] = [];
         for (const h of pending) {
-          const loc = findBlockLocation(paper, h.blockId);
-          const fileRelPath = h.fileRelPath || loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile;
-          if (!fileRelPath) {
-            return { isError: true, content: [{ type: 'text', text: `Cannot locate .tex file for block ${h.blockId}` }] };
+          const built = buildLatexEditForProposalHunk(paper, h);
+          if (!built.ok) {
+            return { isError: true, content: [{ type: 'text', text: built.error }] };
           }
-          edits.push({
-            fileRelPath,
-            blockId: h.blockId,
-            expectedBeforeRawTex: h.originalTex || loc?.block.rawTex || '',
-            newRawTex: h.proposedTex,
-            afterZh: h.proposedZh,
-          });
+          edits.push(built.edit);
         }
         const applied = await workspace.applyLatexEdits(paper_id, edits, {
           summary: `批量接受提案：${batch.title} (${pending.length} 处)`,

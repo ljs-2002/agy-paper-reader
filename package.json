@@ -1,6 +1,6 @@
 {
   "name": "paper-reader",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "license": "MIT",
   "description": "Antigravity MCP App plugin for bilingual academic reading, multi-file LaTeX writing, Git 4-column version diff, inline AI revision proposals, explicit-recipe LaTeX compilation, and external peer review.",

@@ -12,6 +12,8 @@ export interface LatexEditSpec {
   newRawTex: string;
   beforeZh?: string;
   afterZh?: string;
+  insertedTex?: string;
+  targetSectionId?: string;
   prefixContext?: string;
   suffixContext?: string;
   originalOffset?: number;
@@ -281,9 +283,11 @@ export class LatexWorkspaceManager {
     }
 
     const projectRoot = path.resolve(paper.latex.projectDir);
+    const beforeBlockIds = new Set<string>();
     const blockHintMap = new Map<string, { startOffset: number; zh?: string }>();
     for (const sec of paper.sections) {
       for (const blk of sec.blocks) {
+        beforeBlockIds.add(blk.id);
         if (blk.sourceSpan) {
           blockHintMap.set(blk.id, {
             startOffset: blk.sourceSpan.startOffset,
@@ -368,13 +372,57 @@ export class LatexWorkspaceManager {
     // Apply synchronized Chinese translations immediately if provided
     const paraZhPatch: Record<string, string> = {};
     const figZhPatch: Record<string, string> = {};
-    for (const unit of historyUnits) {
-      if (unit.blockId && typeof unit.afterZh === 'string' && unit.afterZh.trim()) {
+    const claimedNewBlockIds = new Set<string>();
+    for (let idx = 0; idx < historyUnits.length; idx++) {
+      const unit = historyUnits[idx];
+      const ed = edits[idx];
+      const afterZh = typeof unit.afterZh === 'string' ? unit.afterZh.trim() : '';
+      if (!afterZh) continue;
+
+      if (ed?.insertedTex) {
+        const candidateSections = ed.targetSectionId
+          ? updatedPaper.sections.filter((s) => s.id === ed.targetSectionId)
+          : updatedPaper.sections.filter((s) => s.sourceFile === ed.fileRelPath);
+        const searchSections =
+          candidateSections.length > 0
+            ? candidateSections
+            : updatedPaper.sections.filter((s) => s.sourceFile === ed.fileRelPath);
+        const newBlocks = searchSections
+          .flatMap((s) => s.blocks)
+          .filter((b) => !beforeBlockIds.has(b.id) && !claimedNewBlockIds.has(b.id));
+        if (newBlocks.length === 1) {
+          const nb = newBlocks[0];
+          claimedNewBlockIds.add(nb.id);
+          if (nb.type === 'figure') figZhPatch[nb.id] = afterZh;
+          else paraZhPatch[nb.id] = afterZh;
+        } else if (newBlocks.length > 1) {
+          const zhParts = afterZh
+            .split(/\r?\n\s*\r?\n/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          if (zhParts.length === newBlocks.length) {
+            for (let bi = 0; bi < newBlocks.length; bi++) {
+              const nb = newBlocks[bi];
+              claimedNewBlockIds.add(nb.id);
+              if (nb.type === 'figure') figZhPatch[nb.id] = zhParts[bi];
+              else paraZhPatch[nb.id] = zhParts[bi];
+            }
+          } else {
+            const nb = newBlocks[0];
+            claimedNewBlockIds.add(nb.id);
+            if (nb.type === 'figure') figZhPatch[nb.id] = afterZh;
+            else paraZhPatch[nb.id] = afterZh;
+          }
+        }
+        continue;
+      }
+
+      if (unit.blockId) {
         const blk = findBlockById(updatedPaper, unit.blockId);
         if (blk?.type === 'figure') {
-          figZhPatch[unit.blockId] = unit.afterZh.trim();
+          figZhPatch[unit.blockId] = afterZh;
         } else if (blk) {
-          paraZhPatch[unit.blockId] = unit.afterZh.trim();
+          paraZhPatch[unit.blockId] = afterZh;
         }
       }
     }

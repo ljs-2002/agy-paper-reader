@@ -4,6 +4,7 @@ import path from 'node:path';
 import { hashNormalizedText, isPathInsideDir, sanitizeId } from '../shared/store.js';
 import {
   BibEntry,
+  CcsConcept,
   CompileRecipeId,
   ContentBlock,
   PaperDocument,
@@ -138,12 +139,85 @@ function skipOptionalBracket(src: string, idx: number): number {
 }
 
 function extractCommandArg(src: string, cmdName: string): string | null {
-  const re = new RegExp(`\\\\${cmdName}\\*?\\s*(?:\\[[^\\]]*\\]\\s*)?\\{`, 'g');
-  const m = re.exec(src);
-  if (!m) return null;
-  const openIdx = m.index + m[0].length - 1;
-  const arg = extractBracedArg(src, openIdx);
-  return arg ? arg.content : null;
+  const calls = extractAllCommandCalls(src, cmdName);
+  return calls.length > 0 ? calls[0].arg : null;
+}
+
+function extractAllCommandCalls(src: string, cmdName: string): Array<{ opt?: string; arg: string }> {
+  const results: Array<{ opt?: string; arg: string }> = [];
+  const re = new RegExp(`\\\\${cmdName}\\*?(?![A-Za-z@])`, 'g');
+  let m: RegExpExecArray | null;
+  let guard = 0;
+  while (guard++ < 200 && (m = re.exec(src)) !== null) {
+    let pos = m.index + m[0].length;
+    while (pos < src.length && /\s/.test(src[pos])) pos++;
+    let opt: string | undefined;
+    if (src[pos] === '[') {
+      const optEnd = skipOptionalBracket(src, pos);
+      if (optEnd > pos + 1 && src[optEnd - 1] === ']') {
+        opt = src.slice(pos + 1, optEnd - 1).trim();
+        pos = optEnd;
+        while (pos < src.length && /\s/.test(src[pos])) pos++;
+      } else {
+        re.lastIndex = Math.max(re.lastIndex, m.index + 1);
+        continue;
+      }
+    }
+    if (src[pos] !== '{') {
+      re.lastIndex = Math.max(re.lastIndex, pos);
+      continue;
+    }
+    const arg = extractBracedArg(src, pos);
+    if (!arg) {
+      re.lastIndex = Math.max(re.lastIndex, pos + 1);
+      continue;
+    }
+    results.push({ opt, arg: arg.content });
+    re.lastIndex = Math.max(re.lastIndex, arg.endIdx);
+  }
+  return results;
+}
+
+function stripCommandCall(src: string, cmdName: string): string {
+  const re = new RegExp(`\\\\${cmdName}\\*?(?![A-Za-z@])`, 'g');
+  let out = src;
+  let guard = 0;
+  while (guard++ < 80) {
+    re.lastIndex = 0;
+    const m = re.exec(out);
+    if (!m) break;
+    let pos = m.index + m[0].length;
+    while (pos < out.length && /\s/.test(out[pos])) pos++;
+    if (out[pos] === '[') {
+      const optEnd = skipOptionalBracket(out, pos);
+      if (optEnd > pos) {
+        pos = optEnd;
+        while (pos < out.length && /\s/.test(out[pos])) pos++;
+      }
+    }
+    if (out[pos] === '{') {
+      const arg = extractBracedArg(out, pos);
+      if (arg) {
+        out = out.slice(0, m.index) + ' ' + out.slice(arg.endIdx);
+        continue;
+      }
+    }
+    // Avoid infinite loop if command has no balanced arg
+    out = out.slice(0, m.index) + ' ' + out.slice(m.index + m[0].length);
+  }
+  return out;
+}
+
+function parseKeywordsFromText(raw: string): string[] {
+  const cleaned = cleanLatexToReadable(raw);
+  return Array.from(
+    new Set(
+      cleaned
+        .split(/[,;]|\\sep/)
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter(Boolean),
+    ),
+  );
 }
 
 function offsetToLine(src: string, offset: number): number {
@@ -433,6 +507,10 @@ interface ParsedFileToken {
 
 const STRUCTURAL_ENVS = new Set([
   'abstract',
+  'CCSXML',
+  'IEEEkeywords',
+  'acks',
+  'teaserfigure',
   'figure',
   'figure*',
   'table',
@@ -455,7 +533,191 @@ const STRUCTURAL_ENVS = new Set([
   'proposition',
   'corollary',
   'proof',
+  'verbatim',
+  'Verbatim',
+  'lstlisting',
+  'minted',
+  'alltt',
 ]);
+
+const METADATA_OR_CONTROL_CMDS = new Set([
+  // Front-matter / author commands
+  'title',
+  'subtitle',
+  'titlenote',
+  'subtitlenote',
+  'author',
+  'authornote',
+  'authornotemark',
+  'orcid',
+  'email',
+  'affiliation',
+  'additionalaffiliation',
+  'institution',
+  'department',
+  'streetaddress',
+  'city',
+  'state',
+  'country',
+  'postcode',
+  'position',
+  'thanks',
+  'date',
+  'keywords',
+  'ccsdesc',
+  'received',
+  'shortauthors',
+  'shorttitle',
+  'IEEEauthorblockN',
+  'IEEEauthorblockA',
+  'affil',
+  'icmltitle',
+  'icmltitlerunning',
+  'icmlauthor',
+  'icmlaffiliation',
+  'icmlcorrespondingauthor',
+  'icmlkeywords',
+  'icmlsetsymbol',
+  // ACM / IEEE / LaTeX macro & setup commands
+  'setcopyright',
+  'copyrightyear',
+  'acmYear',
+  'acmDOI',
+  'acmISBN',
+  'acmConference',
+  'acmBooktitle',
+  'acmPrice',
+  'acmSubmissionID',
+  'settopmatter',
+  'renewcommand',
+  'newcommand',
+  'providecommand',
+  'DeclareMathOperator',
+  'setlength',
+  'addtolength',
+  'setcounter',
+  'stepcounter',
+  'pagestyle',
+  'thispagestyle',
+  'pagenumbering',
+  'hypersetup',
+  'def',
+  'gdef',
+  'edef',
+  'xdef',
+  'let',
+  'makeatletter',
+  'makeatother',
+  'AtBeginDocument',
+  'AtEndDocument',
+  // Standalone layout / control commands
+  'maketitle',
+  'tableofcontents',
+  'appendix',
+  'bibliographystyle',
+  'bibliography',
+  'addbibresource',
+  'printbibliography',
+  'clearpage',
+  'newpage',
+  'pagebreak',
+  'balance',
+  'IEEEpeerreviewmaketitle',
+  'label',
+  'vspace',
+  'hspace',
+  'noindent',
+  'centering',
+  'raggedright',
+  'raggedleft',
+  'smallskip',
+  'medskip',
+  'bigskip',
+  'phantomsection',
+  'addcontentsline',
+  'pdfbookmark',
+  'suppressfloats',
+  'enlargethispage',
+  'sloppy',
+  'fussy',
+  'flushbottom',
+  'raggedbottom',
+  'onecolumn',
+  'twocolumn',
+]);
+
+const MACRO_DEF_CMDS = new Set(['renewcommand', 'newcommand', 'providecommand', 'DeclareMathOperator', 'let']);
+const TEX_DEF_CMDS = new Set(['def', 'gdef', 'edef', 'xdef']);
+
+function isLatexMetadataOnlyChunk(trimmedMasked: string): boolean {
+  let pos = 0;
+  let sawCmd = false;
+  const len = trimmedMasked.length;
+  let guard = 0;
+
+  while (pos < len) {
+    if (guard++ > 500) return false;
+    while (pos < len && /\s/.test(trimmedMasked[pos])) pos++;
+    if (pos >= len) break;
+    if (trimmedMasked[pos] !== '\\') return false;
+
+    const cmdMatch = /^\\([A-Za-z@]+)\*?/.exec(trimmedMasked.slice(pos));
+    if (!cmdMatch) return false;
+    const cmdName = cmdMatch[1];
+    if (!METADATA_OR_CONTROL_CMDS.has(cmdName)) return false;
+    sawCmd = true;
+    pos += cmdMatch[0].length;
+
+    while (pos < len && /\s/.test(trimmedMasked[pos])) pos++;
+
+    // Allow optional unbraced \macroName target (e.g. \renewcommand\shortauthors{...})
+    if (MACRO_DEF_CMDS.has(cmdName) && pos < len && trimmedMasked[pos] === '\\') {
+      const targetMatch = /^\\[A-Za-z@]+/.exec(trimmedMasked.slice(pos));
+      if (!targetMatch) return false;
+      pos += targetMatch[0].length;
+      if (cmdName === 'let') {
+        while (pos < len && (/\s/.test(trimmedMasked[pos]) || trimmedMasked[pos] === '=')) pos++;
+        const rhsMatch = /^\\[A-Za-z@]+/.exec(trimmedMasked.slice(pos));
+        if (!rhsMatch) return false;
+        pos += rhsMatch[0].length;
+        continue;
+      }
+    } else if (TEX_DEF_CMDS.has(cmdName)) {
+      const openIdx = trimmedMasked.indexOf('{', pos);
+      if (openIdx < 0) return false;
+      const bodyArg = extractBracedArg(trimmedMasked, openIdx);
+      if (!bodyArg || bodyArg.endIdx <= pos) return false;
+      pos = bodyArg.endIdx;
+      continue;
+    }
+
+    // Consume any following optional [...] and balanced {...} arguments
+    let argGuard = 0;
+    while (pos < len && argGuard++ < 40) {
+      let wsPos = pos;
+      while (wsPos < len && /\s/.test(trimmedMasked[wsPos])) wsPos++;
+      if (wsPos >= len) {
+        pos = wsPos;
+        break;
+      }
+      const ch = trimmedMasked[wsPos];
+      if (ch === '[') {
+        const endOpt = skipOptionalBracket(trimmedMasked, wsPos);
+        if (endOpt <= wsPos || trimmedMasked[endOpt - 1] !== ']') return false;
+        pos = endOpt;
+      } else if (ch === '{') {
+        const arg = extractBracedArg(trimmedMasked, wsPos);
+        if (!arg || arg.endIdx <= wsPos) return false;
+        pos = arg.endIdx;
+      } else {
+        pos = wsPos;
+        break;
+      }
+    }
+  }
+
+  return sawCmd;
+}
 
 function scanLatexBodyTokens(rawSrc: string, fileRelPath: string, bodyStart: number, bodyEnd: number): ParsedFileToken[] {
   const masked = stripLatexComments(rawSrc, true);
@@ -482,12 +744,8 @@ function scanLatexBodyTokens(rawSrc: string, fileRelPath: string, bodyStart: num
       const trimmedRaw = rawSub.slice(leadLen, rawSub.length - trailLen);
       const trimmedMasked = maskedSub.slice(leadLen, rawSub.length - trailLen).trim();
       if (!trimmedMasked) return;
-      // Ignore standalone control-only lines like \maketitle, \bibliographystyle{...}, \bibliography{...}, \appendix
-      if (
-        /^\\(?:maketitle|tableofcontents|appendix|bibliographystyle\{[^}]*\}|bibliography\{[^}]*\}|printbibliography|clearpage|newpage|balance|IEEEpeerreviewmaketitle|label\{[^}]*\}|vspace\*?\{[^}]*\})\s*$/.test(
-          trimmedMasked,
-        )
-      ) {
+      // Ignore chunks consisting solely of LaTeX front-matter metadata or control commands
+      if (isLatexMetadataOnlyChunk(trimmedMasked)) {
         return;
       }
       tokens.push({
@@ -644,21 +902,58 @@ export function parseLatexProjectFromReader(
   const suggestedRecipe = suggestDefaultCompileRecipe(mainRaw);
   const graphicsPaths = extractGraphicsPaths(preamble);
 
-  // Extract title & author from main file (preamble or early body)
-  const searchHeaderArea = mainRaw.slice(0, Math.min(mainRaw.length, bodyStart + 4000));
-  const rawTitle = extractCommandArg(stripLatexComments(searchHeaderArea, false), 'title');
-  const rawAuthor = extractCommandArg(stripLatexComments(searchHeaderArea, false), 'author');
+  // Extract title, authors, keywords & ACM CCS concepts from main file (preamble or early body)
+  const searchHeaderArea = mainRaw.slice(0, Math.min(mainRaw.length, bodyStart + 12000));
+  const headerClean = stripLatexComments(searchHeaderArea, false);
+  const titleCalls = extractAllCommandCalls(headerClean, 'title');
+  const rawTitle = titleCalls.length > 0 ? titleCalls[0].arg : null;
+  const authorCalls = extractAllCommandCalls(headerClean, 'author');
+  const authorParts: string[] = [];
+  for (const call of authorCalls) {
+    let a = call.arg;
+    for (const sub of ['orcid', 'email', 'authornote', 'authornotemark', 'thanks', 'affiliation']) {
+      a = stripCommandCall(a, sub);
+    }
+    const cleaned = cleanLatexToReadable(a)
+      .replace(/\\and/g, ',')
+      .replace(/\n+/g, ', ');
+    for (const part of cleaned.split(',')) {
+      const trimmed = part.replace(/\s{2,}/g, ' ').trim();
+      if (trimmed && !authorParts.includes(trimmed)) authorParts.push(trimmed);
+    }
+  }
 
   const titleEn =
     options.titleEnOverride?.trim() ||
     (rawTitle ? cleanLatexToReadable(rawTitle).replace(/\n+/g, ' ') : path.basename(options.projectDir));
-  const authors = rawAuthor
-    ? cleanLatexToReadable(rawAuthor)
-        .replace(/\\and/g, ', ')
-        .replace(/\n+/g, ', ')
-        .replace(/\s{2,}/g, ' ')
-        .slice(0, 300)
-    : undefined;
+  const authors = authorParts.length > 0 ? authorParts.join(', ').slice(0, 400) : undefined;
+
+  const keywords: string[] = [];
+  const pushKeywords = (list: string[]) => {
+    for (const kw of list) {
+      if (kw && !keywords.includes(kw)) keywords.push(kw);
+    }
+  };
+  for (const kwCall of extractAllCommandCalls(headerClean, 'keywords')) {
+    pushKeywords(parseKeywordsFromText(kwCall.arg));
+  }
+  const ieeeKwMatch = /\\begin\{IEEEkeywords\}([\s\S]*?)\\end\{IEEEkeywords\}/.exec(headerClean);
+  if (ieeeKwMatch) {
+    pushKeywords(parseKeywordsFromText(ieeeKwMatch[1]));
+  }
+
+  const ccsConcepts: CcsConcept[] = [];
+  for (const ccsCall of extractAllCommandCalls(headerClean, 'ccsdesc')) {
+    const descNormalized = ccsCall.arg
+      .replace(/\\textrightarrow\s*/g, ' → ')
+      .replace(/~/g, ' → ');
+    const desc = cleanLatexToReadable(descNormalized).replace(/\s*→\s*/g, ' → ').trim();
+    if (!desc) continue;
+    ccsConcepts.push({
+      ...(ccsCall.opt ? { significance: ccsCall.opt } : {}),
+      desc,
+    });
+  }
 
   // Recursively flatten tokens across main.tex and all \input/\include chapter files first
   const chapterFiles: string[] = [mainTexRelPath];
@@ -839,7 +1134,75 @@ export function parseLatexProjectFromReader(
 
     if (tok.kind === 'env') {
       const env = tok.envName || '';
-      if (env === 'figure' || env === 'figure*') {
+      if (env === 'CCSXML') {
+        continue;
+      }
+      if (env === 'IEEEkeywords') {
+        const innerKw = tok.rawTex
+          .replace(/^\\begin\{IEEEkeywords\}/, '')
+          .replace(/\\end\{IEEEkeywords\}$/, '')
+          .trim();
+        pushKeywords(parseKeywordsFromText(innerKw));
+        continue;
+      }
+      if (env === 'acks') {
+        const inner = tok.rawTex.replace(/^\\begin\{acks\}/, '').replace(/\\end\{acks\}$/, '').trim();
+        const readable = cleanLatexToReadable(inner);
+        const ackSec: Section = {
+          id: makeUniqueSecId('acks'),
+          level: 1,
+          titleEn: 'Acknowledgments',
+          sourceFile: tok.fileRelPath,
+          blocks: readable
+            ? [
+                {
+                  id: `sec_acks_b1`,
+                  type: 'paragraph',
+                  en: readable,
+                  rawTex: tok.rawTex,
+                  enHash: hashNormalizedText(readable),
+                  sourceSpan: {
+                    fileRelPath: tok.fileRelPath,
+                    startOffset: tok.startOffset,
+                    endOffset: tok.endOffset,
+                    startLine,
+                    endLine,
+                    rawHash,
+                  },
+                  meta: { env },
+                },
+              ]
+            : [],
+        };
+        if (ackSec.blocks.length > 0) {
+          sections.push(ackSec);
+          currentSection = ackSec;
+        }
+        continue;
+      }
+      if (env === 'verbatim' || env === 'Verbatim' || env === 'lstlisting' || env === 'minted' || env === 'alltt') {
+        const inner = tok.rawTex
+          .replace(new RegExp(`^\\\\begin\\{${env}\\}(?:\\[[^\\]]*\\])?(?:\\{[^}]*\\})?\\r?\\n?`), '')
+          .replace(new RegExp(`\\r?\\n?\\\\end\\{${env}\\}$`), '');
+        sec.blocks.push({
+          id: blockId,
+          type: 'callout',
+          en: inner,
+          rawTex: tok.rawTex,
+          enHash: hashNormalizedText(inner),
+          sourceSpan: {
+            fileRelPath: tok.fileRelPath,
+            startOffset: tok.startOffset,
+            endOffset: tok.endOffset,
+            startLine,
+            endLine,
+            rawHash,
+          },
+          meta: { env, isCode: true, nonTranslatable: true },
+        });
+        continue;
+      }
+      if (env === 'figure' || env === 'figure*' || env === 'teaserfigure') {
         const capRaw = extractCommandArg(tok.rawTex, 'caption');
         const capEn = capRaw ? cleanLatexToReadable(capRaw) : '';
         const incMatch = /\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}/.exec(stripLatexComments(tok.rawTex, false));
@@ -1002,6 +1365,8 @@ export function parseLatexProjectFromReader(
     sourceType: 'latex',
     titleEn,
     authors,
+    ...(keywords.length > 0 ? { keywords } : {}),
+    ...(ccsConcepts.length > 0 ? { ccsConcepts } : {}),
     abstractEn: abstractEn || undefined,
     importMode: 'fast',
     bibEntries,

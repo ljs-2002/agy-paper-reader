@@ -10,6 +10,7 @@ import {
   ReviewItem,
   ReviewRunRecord,
   ReviewTemplate,
+  isBlockTranslatable,
 } from '../shared/types.js';
 import { PaperReaderStore, hashNormalizedText } from '../shared/store.js';
 import { cleanLatexToReadable } from './latexParser.js';
@@ -647,7 +648,7 @@ export class ReviewAndTranslationEngine {
         secTitlesToTranslate.push({ id: sec.id, titleEn: sec.titleEn });
       }
       for (const blk of sec.blocks) {
-        if (blk.type === 'equation') continue;
+        if (!isBlockTranslatable(blk)) continue;
         if (blockSet && !blockSet.has(blk.id)) continue;
         const isFig = blk.type === 'figure';
         const curZh = isFig ? blk.captionZh : blk.zh;

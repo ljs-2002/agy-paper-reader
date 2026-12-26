@@ -17,10 +17,10 @@ Best when the user is drafting or revising their own LaTeX paper (including mult
 1. Call `import_latex_project(project_dir=..., main_tex=..., title_en=...)` on `paper-reader_paper-reader`.
    - Recursively expands `\input`, `\include`, and `\subfile` chapter files, parses `.bib` references, resolves local PNG/JPG/SVG/vector-PDF figures, records exact `file:line` source spans for atomic write-back, and starts a file watcher.
 2. Immediately call `open_paper_reader(paper_id=..., tab="reader")` to open the side pane.
-3. For subsequent revision requests (`[paper-reader-revise: ...]` or `[paper-reader-revise-from-review: ...]`):
-   - Fetch full raw LaTeX with `get_paper_context(paper_id=..., include_raw_tex=true)`.
-   - Call `propose_revisions(...)` with complete `proposed_tex`, synchronized `proposed_zh`, multiple `variants` when requested, and `role="ripple"` cross-section hunks when edits ripple to other chapters.
-   - Never overwrite `.tex` files directly unless the user explicitly asks to bypass inline proposal review.
+3. For subsequent writing or revision requests (both `[paper-reader-revise: ...]` UI messages and direct chat edits to an imported workspace `.tex` paper):
+   - Call `get_paper_context(paper_id=..., include_raw_tex=true)` — or omit `paper_id` and pass `project_dir=<workspace_or_tex_dir>` in direct chat — to auto-locate the paper and retrieve raw LaTeX, merged `glossary`, and lightweight `boundAgentSkills` paths (skip re-reading any `SKILL.md` already read verbatim earlier in this conversation).
+   - Call `propose_revisions(...)` with complete `proposed_tex`, synchronized `proposed_zh`, multiple `variants` when requested, and `role="ripple"` cross-section hunks when edits ripple to other chapters. Use `operation: "insert_in_section"` (with `section_id`) when drafting into an empty section, or `operation: "insert_after"` (with `block_id`) when inserting a new paragraph after an existing block.
+   - Never overwrite `.tex` files directly unless the user explicitly asks to bypass inline proposal review; if they do, still call `update_translations(paper_id=..., ...)` afterwards (skipping `equation` / `skipTranslation: true` blocks) so bilingual Chinese stays in sync.
 
 ## 2. PDF Reading — Fast Import (`mode: "fast"`)
 Best when the user wants to start reading immediately and translate sections/paragraphs on demand.

@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-paper-reader/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-6366f1?style=flat-square" alt="Antigravity Plugin" />
-    <img src="https://img.shields.io/badge/version-0.2.1-10b981?style=flat-square" alt="Version 0.2.1" />
+    <img src="https://img.shields.io/badge/version-0.2.2-10b981?style=flat-square" alt="Version 0.2.2" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/python-3%20%2B%20PyMuPDF-3776ab?style=flat-square" alt="Python 3 + PyMuPDF" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
@@ -133,7 +133,7 @@ flowchart LR
 
 ### Option 1: From Release Archive *(Recommended, Zero Build)*
 
-1. Download `paper-reader-v0.2.1.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases).
+1. Download `paper-reader-v0.2.2.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-paper-reader/releases).
 2. Extract the `paper-reader/` folder into Antigravity's global plugins directory on the host where the agent backend runs:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\paper-reader\`
    - **macOS / Linux**: `~/.gemini/config/plugins/paper-reader/`
@@ -201,7 +201,7 @@ npm test            # Run end-to-end MCP server & store test suite
 npm run pack        # Build, sync, and create release/paper-reader-v<version>.zip
 ```
 
-Tagging a release (`git tag v0.2.1 && git push origin v0.2.1`) triggers `.github/workflows/release.yml` to verify versions, typecheck, build, test, checksum, and publish the release zip automatically.
+Tagging a release (`git tag v0.2.2 && git push origin v0.2.2`) triggers `.github/workflows/release.yml` to verify versions, typecheck, build, test, checksum, and publish the release zip automatically.
 
 ---
 

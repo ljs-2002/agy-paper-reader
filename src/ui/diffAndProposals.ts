@@ -346,44 +346,33 @@ export function renderProposalStickyBar(batches: ProposalBatch[]): string {
   `;
 }
 
-export function renderInlineProposalsForBlock(
-  blockId: string,
-  batches: ProposalBatch[],
+function renderProposalCardHtml(
+  batch: ProposalBatch,
+  variantId: string,
+  hunk: ProposalHunk,
   expandedProposalIds: Set<string>,
 ): string {
-  const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
-  for (const b of batches) {
-    if (b.status === 'dismissed') continue;
-    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
-    if (!v) continue;
-    for (const h of v.hunks) {
-      if (h.blockId === blockId && h.status === 'pending') {
-        matches.push({ batch: b, variantId: v.id, hunk: h });
-      }
-    }
-  }
-  if (matches.length === 0) return '';
+  const isInsert = hunk.operation === 'insert_in_section' || hunk.operation === 'insert_after';
+  const origDisplay = isInsert ? '' : hunk.originalEn || hunk.originalTex;
+  const propDisplay = hunk.proposedEn || hunk.proposedTex;
+  const tokens = diffTextTokens(origDisplay, propDisplay);
+  const isRipple = hunk.role === 'ripple';
+  const showRaw = expandedProposalIds.has(`raw:${hunk.id}`);
+  const badgeText = isInsert ? '➕ 新增段落提案' : isRipple ? '🔗 关联修改提案' : '✨ AI 修改提案';
+  const acceptLabel = isInsert ? '✓ 接受插入' : '✓ 接受写回';
 
-  return matches
-    .map(({ batch, variantId, hunk }) => {
-      const origDisplay = hunk.originalEn || hunk.originalTex;
-      const propDisplay = hunk.proposedEn || hunk.proposedTex;
-      const tokens = diffTextTokens(origDisplay, propDisplay);
-      const isRipple = hunk.role === 'ripple';
-      const showRaw = expandedProposalIds.has(`raw:${hunk.id}`);
-
-      return `
+  return `
         <div class="proposal-card ${isRipple ? 'ripple' : ''}" data-proposal-hunk="${escHtml(hunk.id)}" data-batch-id="${escHtml(batch.id)}">
           <div class="proposal-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong>${isRipple ? '🔗 关联修改提案' : '✨ AI 修改提案'}</strong>
+              <strong>${badgeText}</strong>
               <span>${escHtml(batch.title)}</span>
               ${isRipple ? `<span class="status-pill st-ripple">跨段/术语同步</span>` : ''}
               ${hunk.reason ? `<span style="font-size:11.5px;color:var(--text-muted);">· ${escHtml(hunk.reason)}</span>` : ''}
             </div>
             <div style="display:flex;gap:5px;align-items:center;">
               <button class="mini-btn" data-action="toggle-proposal-raw" data-hunk-id="${escHtml(hunk.id)}">${showRaw ? '看渲染 Diff' : '看 .tex 源码 Diff'}</button>
-              <button class="mini-btn accept" data-action="accept-proposal-hunk" data-batch-id="${escHtml(batch.id)}" data-variant-id="${escHtml(variantId)}" data-hunk-id="${escHtml(hunk.id)}">✓ 接受写回</button>
+              <button class="mini-btn accept" data-action="accept-proposal-hunk" data-batch-id="${escHtml(batch.id)}" data-variant-id="${escHtml(variantId)}" data-hunk-id="${escHtml(hunk.id)}">${acceptLabel}</button>
               <button class="mini-btn dismiss" data-action="dismiss-proposal-hunk" data-batch-id="${escHtml(batch.id)}" data-variant-id="${escHtml(variantId)}" data-hunk-id="${escHtml(hunk.id)}">✕ 叉掉</button>
             </div>
           </div>
@@ -409,7 +398,7 @@ export function renderInlineProposalsForBlock(
           <div class="proposal-body">
             ${
               showRaw
-                ? `<div class="proposal-diff-box" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">${renderDiffTokensHtml(diffTextTokens(hunk.originalTex, hunk.proposedTex), 'inline')}</div>`
+                ? `<div class="proposal-diff-box" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">${renderDiffTokensHtml(diffTextTokens(isInsert ? '' : hunk.originalTex, hunk.proposedTex), 'inline')}</div>`
                 : `<div class="proposal-diff-box">${renderDiffTokensHtml(tokens, 'inline')}</div>`
             }
             ${
@@ -425,7 +414,52 @@ export function renderInlineProposalsForBlock(
           </div>
         </div>
       `;
-    })
+}
+
+export function renderInlineProposalsForBlock(
+  blockId: string,
+  batches: ProposalBatch[],
+  expandedProposalIds: Set<string>,
+): string {
+  const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
+  for (const b of batches) {
+    if (b.status === 'dismissed') continue;
+    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
+    if (!v) continue;
+    for (const h of v.hunks) {
+      if (h.operation === 'insert_in_section') continue;
+      if (h.blockId === blockId && h.status === 'pending') {
+        matches.push({ batch: b, variantId: v.id, hunk: h });
+      }
+    }
+  }
+  if (matches.length === 0) return '';
+
+  return matches
+    .map(({ batch, variantId, hunk }) => renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds))
+    .join('');
+}
+
+export function renderInlineProposalsForSection(
+  sectionId: string,
+  batches: ProposalBatch[],
+  expandedProposalIds: Set<string>,
+): string {
+  const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
+  for (const b of batches) {
+    if (b.status === 'dismissed') continue;
+    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
+    if (!v) continue;
+    for (const h of v.hunks) {
+      if (h.operation === 'insert_in_section' && h.sectionId === sectionId && h.status === 'pending') {
+        matches.push({ batch: b, variantId: v.id, hunk: h });
+      }
+    }
+  }
+  if (matches.length === 0) return '';
+
+  return matches
+    .map(({ batch, variantId, hunk }) => renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds))
     .join('');
 }
 

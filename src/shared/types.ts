@@ -245,6 +245,11 @@ export interface Section {
   blocks: ContentBlock[];
 }
 
+export interface CcsConcept {
+  significance?: string;
+  desc: string;
+}
+
 export interface PaperDocument {
   paperId: string;
   sourceType?: PaperSourceType;
@@ -252,6 +257,8 @@ export interface PaperDocument {
   titleZh?: string;
   authors?: string;
   venue?: string;
+  keywords?: string[];
+  ccsConcepts?: CcsConcept[];
   abstractEn?: string;
   abstractZh?: string;
   sourcePdfPath?: string;
@@ -323,8 +330,11 @@ export interface PaperNotesFile {
 
 // ---------- Proposals ----------
 
+export type ProposalOperation = 'replace' | 'insert_after' | 'insert_in_section';
+
 export interface ProposalHunk {
   id: string;
+  operation?: ProposalOperation;
   blockId: string;
   sectionId?: string;
   fileRelPath?: string;
@@ -567,6 +577,25 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   globalGlossary: { rules: [], styleNotes: '' },
   skillBindings: { agentSkills: [], externalSkills: [] },
 };
+
+export function isBlockTranslatable(
+  blk: Pick<ContentBlock, 'type' | 'en' | 'captionEn' | 'meta'>,
+): boolean {
+  if (blk.type === 'equation') return false;
+  if (Boolean(blk.meta?.nonTranslatable) || Boolean(blk.meta?.isCode)) return false;
+  if (blk.type !== 'figure') {
+    const trimmed = (blk.en || '').trim();
+    if (
+      /^\\(?:begin\{CCSXML\}|ccsdesc\b|keywords\b|title\b|subtitle\b|author\b|affiliation\b|renewcommand\b|newcommand\b|providecommand\b|settopmatter\b|acmConference\b|copyrightyear\b|setcopyright\b|received\b)/.test(
+        trimmed,
+      ) ||
+      /^<ccs2012>/i.test(trimmed)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export const COMPILE_RECIPE_LABELS: Record<CompileRecipeId, string> = {
   pdflatex_bibtex: 'pdflatex → bibtex → pdflatex×2 (完整英文编译)',

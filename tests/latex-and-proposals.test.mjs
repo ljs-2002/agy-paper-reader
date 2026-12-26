@@ -995,3 +995,351 @@ Hello world.
     fs.rmSync(projDir, { recursive: true, force: true });
   }
 });
+
+test('ACM front-matter metadata extraction, CCSXML/keywords/author filtering, verbatim/acks handling, and skipTranslation guard', async () => {
+  const dataDir = makeTempDir('pr-data-acm-meta-');
+  const projDir = makeTempDir('pr-latex-acm-meta-');
+  try {
+    fs.writeFileSync(
+      path.join(projDir, 'main.tex'),
+      `\\DocumentMetadata{pdfversion=2.0, pdfstandard=ua-2, tagging=on}
+\\documentclass[sigconf]{acmart}
+\\begin{document}
+\\title[Short Title]{Full Title}
+
+\\author{Anonymous Author(s)}
+\\affiliation{
+  \\institution{Anonymous Institution}
+  \\country{Anonymous}
+}
+\\renewcommand{\\shortauthors}{Anonymous Author(s)}
+
+\\begin{abstract}
+We tackle website fingerprinting drift using online test-time adaptation.
+\\end{abstract}
+
+\\begin{CCSXML}
+<ccs2012>
+  <concept>
+    <concept_id>10002978.10002991.10002994</concept_id>
+    <concept_desc>Security and privacy~Pseudonymity, anonymity and untraceability</concept_desc>
+    <concept_significance>500</concept_significance>
+  </concept>
+</ccs2012>
+\\end{CCSXML}
+
+\\ccsdesc[500]{Security and privacy~Pseudonymity, anonymity and untraceability}
+\\ccsdesc[300]{Computing methodologies~Machine learning}
+
+\\keywords{Website Fingerprinting, Traffic Drift, Online Test-Time Adaptation}
+
+\\maketitle
+
+\\section{Introduction}
+\\noindent This introductory paragraph starts with noindent and must remain in the paper.
+
+\\begin{verbatim}
+python run.py --adapt online
+\\end{verbatim}
+
+\\begin{acks}
+We thank the anonymous reviewers for their constructive feedback.
+\\end{acks}
+\\end{document}
+`,
+      'utf8',
+    );
+
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_import_latex_project', arguments: { project_dir: projDir } },
+      },
+    ]);
+
+    const paper = s1.get(2).result.structuredContent.paper;
+    assert.equal(paper.titleEn, 'Full Title');
+    assert.ok(paper.authors?.includes('Anonymous Author(s)'), `Unexpected authors: ${paper.authors}`);
+    assert.deepEqual(paper.keywords, [
+      'Website Fingerprinting',
+      'Traffic Drift',
+      'Online Test-Time Adaptation',
+    ]);
+    assert.equal(paper.ccsConcepts?.length, 2);
+    assert.deepEqual(paper.ccsConcepts[0], {
+      significance: '500',
+      desc: 'Security and privacy → Pseudonymity, anonymity and untraceability',
+    });
+    assert.deepEqual(paper.ccsConcepts[1], {
+      significance: '300',
+      desc: 'Computing methodologies → Machine learning',
+    });
+
+    // No Front Matter section leaked
+    assert.equal(
+      paper.sections.some((s) => s.id === 'sec_preamble_body' || s.titleEn === 'Front Matter'),
+      false,
+      'Front Matter section must not be created from title/author/affiliation/renewcommand commands',
+    );
+
+    // Abstract section has ONLY the abstract text (no CCSXML, ccsdesc, or keywords blocks)
+    const absSec = paper.sections.find((s) => s.id === 'sec_abstract');
+    assert.ok(absSec, 'Abstract section must exist');
+    assert.equal(absSec.blocks.length, 1, `Expected 1 block in Abstract, got ${absSec.blocks.length}`);
+
+    // Introduction keeps \noindent prose and marks verbatim block as non-translatable code
+    const introSec = paper.sections.find((s) => s.titleEn.includes('Introduction'));
+    assert.ok(introSec, 'Introduction section must exist');
+    assert.ok(
+      introSec.blocks.some((b) => b.en.includes('This introductory paragraph starts with noindent')),
+      'Prose starting with \\noindent must be preserved',
+    );
+    const codeBlk = introSec.blocks.find((b) => b.meta?.isCode === true);
+    assert.ok(codeBlk, 'verbatim block must be flagged with meta.isCode = true');
+    assert.equal(codeBlk.meta?.nonTranslatable, true);
+    assert.ok(codeBlk.en.includes('python run.py --adapt online'));
+
+    // Acknowledgments section created cleanly from \begin{acks}
+    const ackSec = paper.sections.find((s) => s.titleEn === 'Acknowledgments');
+    assert.ok(ackSec, 'Acknowledgments section must be created from \\begin{acks}');
+    assert.ok(ackSec.blocks[0]?.en.includes('anonymous reviewers'));
+
+    // Verify get_paper_context sets skipTranslation: true on code block only
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_paper_context', arguments: { paper_id: paper.paperId } },
+      },
+    ]);
+    const ctx = JSON.parse(s2.get(2).result.content[0].text);
+    const ctxIntro = ctx.sections.find((s) => s.titleEn.includes('Introduction'));
+    const ctxProse = ctxIntro.blocks.find((b) => b.en.includes('introductory paragraph'));
+    const ctxCode = ctxIntro.blocks.find((b) => b.id === codeBlk.id);
+    assert.equal(ctxProse.skipTranslation, undefined, 'Normal prose must not have skipTranslation');
+    assert.equal(ctxCode.skipTranslation, true, 'Code block must be marked skipTranslation: true');
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});
+
+test('Direct-chat linkage: get_paper_context(project_dir) returns boundAgentSkills & merged glossary, plus insert_in_section and insert_after proposals with ZH sync & undo/redo', async () => {
+  const dataDir = makeTempDir('pr-data-direct-chat-');
+  const projDir = makeTempDir('pr-latex-direct-chat-');
+  const skillPath = path.join(projDir, 'custom-style', 'SKILL.md');
+  try {
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, '---\nname: custom-style\ndescription: Test style\n---\nKeep prose concise.\n', 'utf8');
+    fs.writeFileSync(
+      path.join(projDir, 'main.tex'),
+      `\\documentclass{article}
+\\title{Direct Chat Drafting}
+\\begin{document}
+\\section{Introduction}
+We motivate online adaptation under traffic drift.
+
+\\section{Methodology}
+\\end{document}
+`,
+      'utf8',
+    );
+
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'app_save_settings',
+          arguments: {
+            settings: {
+              globalGlossary: {
+                rules: [{ id: 'g1', term: '图引用', preferred: 'Fig.', avoid: 'Figure' }],
+                styleNotes: 'Prefer active voice.',
+              },
+              skillBindings: {
+                agentSkills: [{ name: 'custom-style', skillMdPath: skillPath }],
+                externalSkills: [],
+              },
+            },
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'app_import_latex_project', arguments: { project_dir: projDir } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'get_paper_context', arguments: { project_dir: projDir } },
+      },
+    ]);
+
+    const imported = s1.get(3).result.structuredContent.paper;
+    const paperId = imported.paperId;
+    const ctx = JSON.parse(s1.get(4).result.content[0].text);
+    assert.equal(ctx.paperId, paperId, 'get_paper_context(project_dir) must auto-locate imported paper');
+    assert.equal(ctx.boundAgentSkills.length, 1);
+    assert.equal(ctx.boundAgentSkills[0].name, 'custom-style');
+    assert.equal(ctx.boundAgentSkills[0].skillMdPath, path.resolve(skillPath));
+    assert.equal(ctx.boundAgentSkills[0].content, undefined, 'boundAgentSkills must be lightweight references only');
+    assert.equal(ctx.glossary.rules[0].preferred, 'Fig.');
+    assert.ok(ctx.glossary.styleNotes.includes('active voice'));
+
+    const introSec = ctx.sections.find((s) => s.titleEn.includes('Introduction'));
+    const methodSec = ctx.sections.find((s) => s.titleEn.includes('Methodology'));
+    assert.ok(introSec && methodSec);
+    assert.equal(methodSec.blocks.length, 0, 'Methodology section must start empty');
+
+    // Propose insert_in_section into empty Methodology section
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: '起草 Methodology 初稿',
+            variants: [
+              {
+                id: 'v1',
+                label: '方案 A',
+                hunks: [
+                  {
+                    operation: 'insert_in_section',
+                    section_id: methodSec.id,
+                    proposed_tex: 'We update batch-norm statistics online using uncertainty weights.',
+                    proposed_zh: '我们使用不确定性权重在线更新批归一化统计量。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId } },
+      },
+    ]);
+
+    const batch = s2.get(3).result.structuredContent.batches[0];
+    assert.equal(batch.variants[0].hunks[0].operation, 'insert_in_section');
+    const hunkId = batch.variants[0].hunks[0].id;
+
+    // Accept insert_in_section -> verify .tex updated & ZH synced -> undo -> redo
+    const s3 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'app_accept_proposal_hunk',
+          arguments: { paper_id: paperId, batch_id: batch.id, variant_id: 'v1', hunk_id: hunkId },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'app_undo_edit', arguments: { paper_id: paperId } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'app_redo_edit', arguments: { paper_id: paperId } },
+      },
+    ]);
+
+    const afterInsert = s3.get(2).result.structuredContent.paper;
+    const methodAfter = afterInsert.sections.find((s) => s.id === methodSec.id);
+    assert.equal(methodAfter.blocks.length, 1);
+    assert.ok(methodAfter.blocks[0].en.includes('uncertainty weights'));
+    assert.equal(methodAfter.blocks[0].zh, '我们使用不确定性权重在线更新批归一化统计量。');
+
+    const afterUndo = s3.get(3).result.structuredContent.paper;
+    assert.equal(afterUndo.sections.find((s) => s.id === methodSec.id).blocks.length, 0);
+
+    const afterRedo = s3.get(4).result.structuredContent.paper;
+    assert.equal(afterRedo.sections.find((s) => s.id === methodSec.id).blocks.length, 1);
+
+    // Propose insert_after on Introduction's first block & accept
+    const introBlkId = introSec.blocks[0].id;
+    const s4 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: '在引言后追加贡献段落',
+            variants: [
+              {
+                id: 'v1',
+                label: '方案 A',
+                hunks: [
+                  {
+                    operation: 'insert_after',
+                    block_id: introBlkId,
+                    proposed_tex: 'Our key contributions are threefold and validated across four drift scenarios.',
+                    proposed_zh: '我们的主要贡献有三个方面，并在四种漂移场景下完成验证。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const batch2 = s4.get(3).result.structuredContent.batches.find((b) => b.title === '在引言后追加贡献段落');
+    const hunk2Id = batch2.variants[0].hunks[0].id;
+
+    const s5 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'app_accept_proposal_hunk',
+          arguments: { paper_id: paperId, batch_id: batch2.id, variant_id: 'v1', hunk_id: hunk2Id },
+        },
+      },
+    ]);
+    const afterInsertAfter = s5.get(2).result.structuredContent.paper;
+    const introAfter = afterInsertAfter.sections.find((s) => s.id === introSec.id);
+    assert.equal(introAfter.blocks.length, 2);
+    assert.ok(introAfter.blocks[1].en.includes('key contributions are threefold'));
+    assert.equal(introAfter.blocks[1].zh, '我们的主要贡献有三个方面，并在四种漂移场景下完成验证。');
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});

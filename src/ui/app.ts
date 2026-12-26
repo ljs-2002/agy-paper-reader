@@ -41,6 +41,7 @@ import {
   TranslationEngineMode,
   VersionRef,
   ViewMode,
+  isBlockTranslatable,
 } from '../shared/types.js';
 import {
   formatBeijingTime,
@@ -48,6 +49,7 @@ import {
   renderCompileDropdownMenu,
   renderDiffView,
   renderInlineProposalsForBlock,
+  renderInlineProposalsForSection,
   renderProposalStickyBar,
   renderWritingSubbar,
 } from './diffAndProposals.js';
@@ -786,8 +788,20 @@ function buildRevisionProposalPrompt(params: {
   variants?: number;
   existingBatchId?: string;
   existingHunkId?: string;
+  isEmptySection?: boolean;
 }): string {
-  const { paper, note, blockId, sectionId, chapterFile, instruction, variants = 1, existingBatchId, existingHunkId } = params;
+  const {
+    paper,
+    note,
+    blockId,
+    sectionId,
+    chapterFile,
+    instruction,
+    variants = 1,
+    existingBatchId,
+    existingHunkId,
+    isEmptySection,
+  } = params;
   const reqSkillsAttr = getBoundAgentSkillTagAttr(paper);
   const tagParts = [`[paper-reader-revise: paper_id=${paper.paperId}`];
   if (note) tagParts.push(`note_id=${note.id}`);
@@ -806,6 +820,7 @@ function buildRevisionProposalPrompt(params: {
   const skillsBlock = formatBoundAgentSkillsPromptBlock(paper);
   if (skillsBlock) lines.push(skillsBlock);
   if (chapterFile) lines.push(`目标章节文件：${chapterFile}`);
+  if (sectionId) lines.push(`目标章节 section_id：${sectionId}`);
   if (blockId) lines.push(`目标段落 block_id：${blockId}`);
   if (note?.highlights?.length) {
     lines.push('关联高亮原文：');
@@ -820,6 +835,9 @@ function buildRevisionProposalPrompt(params: {
   lines.push(
     '',
     `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}", ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
+    ...(isEmptySection && sectionId
+      ? [`该章节目前为空，请在 hunk 中设置 operation="insert_in_section" 与 section_id="${sectionId}" 插入新起草段落。`]
+      : []),
     `注意：每个 hunk 必须提供完整的 proposed_tex，并同步提供准确自然的中文译文 proposed_zh；如修改涉及跨段/跨章术语或表述一致性，请一并附带 role="ripple" 的关联 hunk。`,
   );
   return lines.join('\n');
@@ -1005,8 +1023,8 @@ async function requestTranslation(scope: { sectionId?: string; blockIds?: string
   const msg = [
     parts.join(' '),
     engine === 'agent_flash'
-      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」，并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
-      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」，并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
+      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
+      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
   ].join('\n');
 
   const ok = await sendToAgent(msg);
@@ -2260,9 +2278,11 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
   const enHtml =
     blk.type === 'equation'
       ? renderEquationBlock(blk.rawTex || blk.en)
-      : isLatex
-        ? renderAcademicText(blk.en, doc.bibEntries)
-        : escHtml(blk.en);
+      : blk.meta?.isCode
+        ? `<pre class="tex-code-block"><code>${escHtml(blk.en)}</code></pre>`
+        : isLatex
+          ? renderAcademicText(blk.en, doc.bibEntries)
+          : escHtml(blk.en);
 
   return `
     <div class="bi-block-wrap" id="blk-${escHtml(blk.id)}">
@@ -2288,8 +2308,12 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
                     ? `<div class="stale-banner"><span>英文已改动，中文译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 同步译文</button></div>`
                     : ''
                 }${escHtml(blk.zh)}`
-              : blk.type === 'equation'
-                ? `<div style="font-size:12px;color:var(--text-soft);font-style:italic;">（公式块 — 如需文字解读可点击批注或划词提问）</div>`
+              : !isBlockTranslatable(blk)
+                ? `<div style="font-size:12px;color:var(--text-soft);font-style:italic;">${
+                    blk.type === 'equation'
+                      ? '（公式块 — 如需文字解读可点击批注或划词提问）'
+                      : '（代码 / LaTeX 元数据块 — 补全中文时将自动跳过）'
+                  }</div>`
                 : `<div class="untranslated-box"><span>暂无中文对照</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此段</button>` : ''}</div>`
           }
         </div>
@@ -2355,7 +2379,7 @@ function renderReaderTab(): string {
     : doc.sections;
 
   const untranslatedAll = visibleSections.some((s) =>
-    s.blocks.some((b) => b.type !== 'equation' && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale)),
+    s.blocks.some((b) => isBlockTranslatable(b) && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale)),
   );
   const targetVer = state.versions.find((v) => v.id === state.targetRef);
 
@@ -2401,6 +2425,17 @@ function renderReaderTab(): string {
       <div class="card">
         <h1 class="paper-title-en">${escHtml(doc.titleEn)}</h1>
         ${doc.titleZh ? `<div class="paper-title-zh">${escHtml(doc.titleZh)}</div>` : ''}
+        ${doc.authors ? `<div class="paper-authors">👤 ${escHtml(doc.authors)}</div>` : ''}
+        ${
+          doc.keywords?.length
+            ? `<div class="paper-tags-row"><span class="paper-tags-label">Keywords</span>${doc.keywords.map((k) => `<span class="meta-chip">${escHtml(k)}</span>`).join('')}</div>`
+            : ''
+        }
+        ${
+          doc.ccsConcepts?.length
+            ? `<div class="paper-tags-row"><span class="paper-tags-label">ACM CCS</span>${doc.ccsConcepts.map((c) => `<span class="meta-chip meta-chip-ccs">${escHtml(c.desc)}${c.significance ? ` <em>(${escHtml(c.significance)})</em>` : ''}</span>`).join('')}</div>`
+            : ''
+        }
         <div class="paper-meta">
           <span class="status-pill ${isLatex ? 'st-answered' : 'st-draft'}">${isLatex ? 'LaTeX 分章工程' : 'PDF 阅读'}</span>
           <span>ID: <code>${escHtml(doc.paperId)}</code></span>
@@ -2455,7 +2490,7 @@ function renderReaderTab(): string {
       ${visibleSections
         .map((sec) => {
           const hasUntranslated = sec.blocks.some(
-            (b) => b.type !== 'equation' && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale),
+            (b) => isBlockTranslatable(b) && (b.type === 'figure' ? !b.captionZh : !b.zh || b.zhStale),
           );
           const headingTag = sec.level === 2 ? 'h3' : 'h2';
           return `
@@ -2472,7 +2507,7 @@ function renderReaderTab(): string {
                           <button class="mini-btn" data-action="add-direct-note" data-kind="section" data-target-id="${escHtml(sec.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✎ 本节记笔记</button>
                           ${
                             isLatex
-                              ? `<button class="mini-btn" data-action="quick-revise-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✨ 请 Agent 改本节</button>`
+                              ? `<button class="mini-btn" data-action="quick-revise-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}" ${sec.blocks.length === 0 ? 'data-is-empty="1"' : ''}>${sec.blocks.length === 0 ? '✨ 请 Agent 起草本节' : '✨ 请 Agent 改本节'}</button>`
                               : ''
                           }
                           ${
@@ -2488,6 +2523,16 @@ function renderReaderTab(): string {
               </div>
               ${renderInlineCardsForTarget('section', sec.id)}
               ${sec.blocks.map((blk) => renderBlock(blk, sec, doc, readOnly)).join('')}
+              ${(() => {
+                const secProps = !readOnly
+                  ? renderInlineProposalsForSection(sec.id, state.proposals, state.expandedProposalIds)
+                  : '';
+                if (secProps) return secProps;
+                if (isLatex && sec.blocks.length === 0 && !readOnly) {
+                  return `<div style="font-size:12px;color:var(--text-soft);padding:6px 2px;">（本节暂无正文 — 可点击「✨ 请 Agent 起草本节」或直接在对话栏要求 Agent 撰写并提交内联预览卡片）</div>`;
+                }
+                return '';
+              })()}
             </div>
           `;
         })
@@ -4019,13 +4064,18 @@ document.addEventListener('click', async (e) => {
       if (!state.paper) break;
       const sid = actEl.dataset.secId!;
       const label = actEl.dataset.label || sid;
+      const isEmpty = actEl.dataset.isEmpty === '1';
       openGenericModal(
-        `✨ 请 Agent 修改章节「${label}」`,
+        isEmpty ? `✨ 请 Agent 起草空章节「${label}」` : `✨ 请 Agent 修改章节「${label}」`,
         `
           ${renderBoundAgentSkillsHint(state.paper)}
           <div class="form-row">
-            <label>本节修改目标</label>
-            <textarea id="quickReviseText" class="note-textarea" style="min-height:90px;" placeholder="例如：检查本节所有段落的论证严谨度，消除重复句式并提交逐段修改提案..."></textarea>
+            <label>${isEmpty ? '本节起草要求 / 要点' : '本节修改目标'}</label>
+            <textarea id="quickReviseText" class="note-textarea" style="min-height:90px;" placeholder="${
+              isEmpty
+                ? '例如：根据论文动机和实验设置起草 2 段 Method 初稿，并同步附带中文译文作为内联新增提案...'
+                : '例如：检查本节所有段落的论证严谨度，消除重复句式并提交逐段修改提案...'
+            }"></textarea>
           </div>
           <div class="form-row">
             <label>生成候选方案数</label>
@@ -4036,7 +4086,7 @@ document.addEventListener('click', async (e) => {
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
             <button class="icon-btn" data-action="close-generic-modal">取消</button>
-            <button class="icon-btn primary" data-action="submit-quick-revise" data-sec-id="${escHtml(sid)}">发送给 Agent</button>
+            <button class="icon-btn primary" data-action="submit-quick-revise" data-sec-id="${escHtml(sid)}" ${isEmpty ? 'data-is-empty="1"' : ''}>发送给 Agent</button>
           </div>
         `,
         480,
@@ -4074,13 +4124,17 @@ document.addEventListener('click', async (e) => {
       if (!state.paper) break;
       const ta = document.getElementById('quickReviseText') as HTMLTextAreaElement | null;
       const varSel = document.getElementById('quickReviseVariants') as HTMLSelectElement | null;
+      const isEmptySection = actEl.dataset.isEmpty === '1';
       const prompt = buildRevisionProposalPrompt({
         paper: state.paper,
         blockId: actEl.dataset.blockId || undefined,
         sectionId: actEl.dataset.secId || undefined,
         chapterFile: actEl.dataset.chapter || undefined,
-        instruction: ta?.value.trim() || '请按顶会学术标准润色并提交内联修改提案',
+        instruction:
+          ta?.value.trim() ||
+          (isEmptySection ? '请按顶会学术标准起草本节初稿并提交内联新增提案' : '请按顶会学术标准润色并提交内联修改提案'),
         variants: Number(varSel?.value || '1'),
+        isEmptySection,
       });
       closeGenericModal();
       const ok = await sendToAgent(prompt);

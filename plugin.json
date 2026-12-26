@@ -1,7 +1,7 @@
 {
   "name": "paper-reader",
   "displayName": "Paper Reader",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Interactive bilingual academic paper reader, multi-file LaTeX writing & Git 4-column diff workspace, inline AI revision proposals, explicit-recipe LaTeX compiler, and venue-calibrated external peer review.",
   "author": "ljs-2002",
   "homepage": "https://github.com/ljs-2002/agy-paper-reader",
