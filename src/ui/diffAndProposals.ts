@@ -301,7 +301,12 @@ export function renderCompileDropdownMenu(
   `;
 }
 
-export function renderProposalStickyBar(batches: ProposalBatch[]): string {
+export type ProposalViewMode = 'inline' | 'split' | 'raw';
+
+export function renderProposalStickyBar(
+  batches: ProposalBatch[],
+  defaultViewMode: 'inline' | 'split' = 'inline',
+): string {
   const openBatches = batches.filter((b) => b.status === 'open');
   if (openBatches.length === 0) return '';
 
@@ -336,7 +341,11 @@ export function renderProposalStickyBar(batches: ProposalBatch[]): string {
         ${rippleTotal > 0 ? `<span class="status-pill st-ripple">含 ${rippleTotal} 处跨段关联修改</span>` : ''}
         <span style="color:var(--text-muted);">${escHtml(firstBatch.title)}</span>
       </div>
-      <div style="display:flex;gap:5px;flex-wrap:wrap;">
+      <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+        <div class="proposal-mode-seg" title="一键切换全部待审提案的展示方式">
+          <button class="proposal-mode-btn ${defaultViewMode === 'inline' ? 'active' : ''}" data-action="set-proposal-view-all" data-mode="inline">行内 Diff</button>
+          <button class="proposal-mode-btn ${defaultViewMode === 'split' ? 'active' : ''}" data-action="set-proposal-view-all" data-mode="split">前后分块</button>
+        </div>
         <button class="mini-btn" data-action="jump-proposal-hunk" data-dir="prev">↑ 上一处</button>
         <button class="mini-btn" data-action="jump-proposal-hunk" data-dir="next">↓ 下一处</button>
         <button class="mini-btn accept" data-action="accept-proposal-batch" data-batch-id="${escHtml(firstBatch.id)}">✓ 接受本批 (${firstBatchPending})</button>
@@ -373,12 +382,54 @@ export function hasPendingReplaceProposal(blockId: string, batches: ProposalBatc
   return false;
 }
 
+function renderCleanBiRowsHtml(enText: string, zhText: string, bibEntries?: Record<string, BibEntry>, emptyZhText = '（暂无中文对照）'): string {
+  const enParas = splitProposalParas(enText);
+  const zhParas = splitProposalParas(zhText);
+  if (enParas.length > 1 && enParas.length === zhParas.length) {
+    return enParas
+      .map(
+        (ep, i) => `
+          <div class="bi-row proposal-bi-row">
+            <div class="bi-en">${renderAcademicText(ep, bibEntries)}</div>
+            <div class="bi-zh">${renderAcademicText(zhParas[i], bibEntries)}</div>
+          </div>
+        `,
+      )
+      .join('');
+  }
+  if (enParas.length > 1 && zhParas.length > 0) {
+    const rowCount = Math.max(enParas.length, zhParas.length);
+    const rows: string[] = [];
+    for (let i = 0; i < rowCount; i++) {
+      rows.push(`
+        <div class="bi-row proposal-bi-row">
+          <div class="bi-en">${enParas[i] ? renderAcademicText(enParas[i], bibEntries) : ''}</div>
+          <div class="bi-zh">${zhParas[i] ? renderAcademicText(zhParas[i], bibEntries) : `<span style="font-size:12px;color:var(--text-soft);">（此段暂无对应中文）</span>`}</div>
+        </div>
+      `);
+    }
+    return rows.join('');
+  }
+  return `
+    <div class="bi-row proposal-bi-row">
+      <div class="bi-en">${enText ? renderAcademicText(enText, bibEntries) : `<span style="font-size:12px;color:var(--text-soft);">（无英文原文）</span>`}</div>
+      <div class="bi-zh">${zhText ? renderAcademicText(zhText, bibEntries) : `<span style="font-size:12px;color:var(--text-soft);">${emptyZhText}</span>`}</div>
+    </div>
+  `;
+}
+
 function renderProposalCardHtml(
   batch: ProposalBatch,
   variantId: string,
   hunk: ProposalHunk,
   expandedProposalIds: Set<string>,
-  opts?: { oldZh?: string; bibEntries?: Record<string, BibEntry>; inPlace?: boolean },
+  opts?: {
+    oldZh?: string;
+    bibEntries?: Record<string, BibEntry>;
+    inPlace?: boolean;
+    defaultViewMode?: 'inline' | 'split';
+    hunkViewModes?: Record<string, ProposalViewMode>;
+  },
 ): string {
   const isInsert = hunk.operation === 'insert_in_section' || hunk.operation === 'insert_after';
   const origEn = hunk.originalEn || hunk.originalTex || '';
@@ -387,12 +438,14 @@ function renderProposalCardHtml(
   const propZh = (hunk.proposedZh || '').trim();
   const bibEntries = opts?.bibEntries;
   const isRipple = hunk.role === 'ripple';
-  const showRaw = expandedProposalIds.has(`raw:${hunk.id}`);
+  const rawLegacy = expandedProposalIds.has(`raw:${hunk.id}`);
+  const requestedMode: ProposalViewMode = opts?.hunkViewModes?.[hunk.id] || (rawLegacy ? 'raw' : (opts?.defaultViewMode || 'inline'));
+  const viewMode: ProposalViewMode = isInsert && requestedMode === 'split' ? 'inline' : requestedMode;
   const badgeText = isInsert ? '➕ 新增段落提案' : isRipple ? '🔗 关联修改提案' : '✨ AI 修改提案';
   const acceptLabel = isInsert ? '✓ 接受插入' : '✓ 接受写回';
 
   let diffBodyHtml = '';
-  if (showRaw) {
+  if (viewMode === 'raw') {
     const rawEnHtml = renderDiffTokensHtml(diffTextTokens(isInsert ? '' : hunk.originalTex, hunk.proposedTex), 'inline', {
       raw: true,
     });
@@ -407,6 +460,25 @@ function renderProposalCardHtml(
         <div class="bi-row proposal-bi-row">
           <div class="bi-en" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;">${rawEnHtml}</div>
           <div class="bi-zh" style="font-size:12.5px;line-height:1.65;">${rawZhHtml}</div>
+        </div>
+      </div>
+    `;
+  } else if (viewMode === 'split' && !isInsert) {
+    const hideBefore = expandedProposalIds.has(`hide-before:${hunk.id}`);
+    diffBodyHtml = `
+      <div class="proposal-split-wrap">
+        <div class="proposal-split-section is-before">
+          <div class="proposal-split-label">
+            <span>修改前（原稿）</span>
+            <button class="mini-btn" data-action="toggle-proposal-before" data-hunk-id="${escHtml(hunk.id)}">${hideBefore ? '展开原稿' : '收起原稿'}</button>
+          </div>
+          ${hideBefore ? '' : `<div class="proposal-bi-rows" style="margin-bottom:0;">${renderCleanBiRowsHtml(origEn, oldZh, bibEntries, '（原稿暂无中文对照）')}</div>`}
+        </div>
+        <div class="proposal-split-section is-after">
+          <div class="proposal-split-label">
+            <span>修改后（新稿）</span>
+          </div>
+          <div class="proposal-bi-rows" style="margin-bottom:0;">${renderCleanBiRowsHtml(propEn, propZh, bibEntries, '（本次提案未附带新中文译文）')}</div>
         </div>
       </div>
     `;
@@ -481,8 +553,17 @@ function renderProposalCardHtml(
               ${isRipple ? `<span class="status-pill st-ripple">跨段/术语同步</span>` : ''}
               ${hunk.reason ? `<span style="font-size:11.5px;color:var(--text-muted);">· ${escHtml(hunk.reason)}</span>` : ''}
             </div>
-            <div style="display:flex;gap:5px;align-items:center;">
-              <button class="mini-btn" data-action="toggle-proposal-raw" data-hunk-id="${escHtml(hunk.id)}">${showRaw ? '看渲染 Diff' : '看 .tex 源码 Diff'}</button>
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+              <div class="proposal-mode-seg">
+                ${
+                  isInsert
+                    ? `<button class="proposal-mode-btn ${viewMode !== 'raw' ? 'active' : ''}" data-action="set-proposal-view-hunk" data-hunk-id="${escHtml(hunk.id)}" data-mode="inline">渲染预览</button>
+                       <button class="proposal-mode-btn ${viewMode === 'raw' ? 'active' : ''}" data-action="set-proposal-view-hunk" data-hunk-id="${escHtml(hunk.id)}" data-mode="raw">源码</button>`
+                    : `<button class="proposal-mode-btn ${viewMode === 'inline' ? 'active' : ''}" data-action="set-proposal-view-hunk" data-hunk-id="${escHtml(hunk.id)}" data-mode="inline">行内 Diff</button>
+                       <button class="proposal-mode-btn ${viewMode === 'split' ? 'active' : ''}" data-action="set-proposal-view-hunk" data-hunk-id="${escHtml(hunk.id)}" data-mode="split">前后分块</button>
+                       <button class="proposal-mode-btn ${viewMode === 'raw' ? 'active' : ''}" data-action="set-proposal-view-hunk" data-hunk-id="${escHtml(hunk.id)}" data-mode="raw">源码</button>`
+                }
+              </div>
               <button class="mini-btn accept" data-action="accept-proposal-hunk" data-batch-id="${escHtml(batch.id)}" data-variant-id="${escHtml(variantId)}" data-hunk-id="${escHtml(hunk.id)}">${acceptLabel}</button>
               <button class="mini-btn dismiss" data-action="dismiss-proposal-hunk" data-batch-id="${escHtml(batch.id)}" data-variant-id="${escHtml(variantId)}" data-hunk-id="${escHtml(hunk.id)}">✕ 叉掉</button>
             </div>
@@ -522,7 +603,13 @@ export function renderInlineProposalsForBlock(
   blockId: string,
   batches: ProposalBatch[],
   expandedProposalIds: Set<string>,
-  opts?: { oldZh?: string; bibEntries?: Record<string, BibEntry>; filter?: 'replace' | 'insert_after' | 'all' },
+  opts?: {
+    oldZh?: string;
+    bibEntries?: Record<string, BibEntry>;
+    filter?: 'replace' | 'insert_after' | 'all';
+    defaultViewMode?: 'inline' | 'split';
+    hunkViewModes?: Record<string, ProposalViewMode>;
+  },
 ): string {
   const filter = opts?.filter || 'all';
   const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
@@ -547,6 +634,8 @@ export function renderInlineProposalsForBlock(
         oldZh: opts?.oldZh,
         bibEntries: opts?.bibEntries,
         inPlace: filter === 'replace',
+        defaultViewMode: opts?.defaultViewMode,
+        hunkViewModes: opts?.hunkViewModes,
       }),
     )
     .join('');
@@ -556,7 +645,11 @@ export function renderInlineProposalsForSection(
   sectionId: string,
   batches: ProposalBatch[],
   expandedProposalIds: Set<string>,
-  opts?: { bibEntries?: Record<string, BibEntry> },
+  opts?: {
+    bibEntries?: Record<string, BibEntry>;
+    defaultViewMode?: 'inline' | 'split';
+    hunkViewModes?: Record<string, ProposalViewMode>;
+  },
 ): string {
   const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
   for (const b of batches) {
@@ -573,7 +666,11 @@ export function renderInlineProposalsForSection(
 
   return matches
     .map(({ batch, variantId, hunk }) =>
-      renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds, { bibEntries: opts?.bibEntries }),
+      renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds, {
+        bibEntries: opts?.bibEntries,
+        defaultViewMode: opts?.defaultViewMode,
+        hunkViewModes: opts?.hunkViewModes,
+      }),
     )
     .join('');
 }

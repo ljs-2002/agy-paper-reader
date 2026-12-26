@@ -44,6 +44,7 @@ import {
   isBlockTranslatable,
 } from '../shared/types.js';
 import {
+  ProposalViewMode,
   formatBeijingTime,
   hasPendingReplaceProposal,
   parseDeadlineInputToUtcIso,
@@ -134,6 +135,8 @@ interface UiState {
   editingTexDraftZh: string;
   savingTexBlock: boolean;
   expandedProposalIds: Set<string>;
+  proposalViewMode: 'inline' | 'split';
+  proposalHunkViewModes: Record<string, ProposalViewMode>;
   activeProposalCycleIdx: number;
   compileState: CompileJobState | null;
   compileMenuOpen: boolean;
@@ -214,6 +217,8 @@ const state: UiState = {
   editingTexDraftZh: '',
   savingTexBlock: false,
   expandedProposalIds: new Set<string>(),
+  proposalViewMode: 'inline',
+  proposalHunkViewModes: {},
   activeProposalCycleIdx: -1,
   compileState: null,
   compileMenuOpen: false,
@@ -1348,9 +1353,10 @@ async function askAgentBatchRevise(): Promise<void> {
   );
 }
 
-async function requestTranslation(scope: { sectionId?: string; blockIds?: string[]; label: string }): Promise<void> {
+async function requestTranslation(scope: { sectionId?: string; blockIds?: string[]; label: string; force?: boolean }): Promise<void> {
   if (!state.paper) return;
   const engine = state.settings.translationEngine || 'agent_flash';
+  const isForce = Boolean(scope.force || (scope.blockIds && scope.blockIds.length > 0));
 
   if (engine === 'external_api') {
     if (state.translatingExternal) {
@@ -1361,7 +1367,7 @@ async function requestTranslation(scope: { sectionId?: string; blockIds?: string
     const reqGen = activePaperSessionGen;
     state.translatingExternal = true;
     state.pendingActivityUntil = Date.now() + 90_000;
-    showToast(`⚡ 正在通过外部轻量 API 翻译「${scope.label}」...`);
+    showToast(`⚡ 正在通过外部轻量 API ${isForce ? '重译' : '翻译'}「${scope.label}」...`);
     try {
       const res = await callTool<{
         translatedCount: number;
@@ -1373,7 +1379,7 @@ async function requestTranslation(scope: { sectionId?: string; blockIds?: string
         paper_id: reqPaperId,
         section_id: scope.sectionId || undefined,
         block_ids: scope.blockIds?.length ? scope.blockIds : undefined,
-        only_untranslated_or_stale: !(scope.blockIds && scope.blockIds.length > 0),
+        only_untranslated_or_stale: scope.force ? false : !(scope.blockIds && scope.blockIds.length > 0),
       });
       if (state.activePaperId === reqPaperId && activePaperSessionGen === reqGen) {
         if (res.paper) state.paper = res.paper;
@@ -1394,17 +1400,19 @@ async function requestTranslation(scope: { sectionId?: string; blockIds?: string
   const parts = [`[paper-reader-translate: paper_id=${state.paper.paperId} engine=${engine}`];
   if (scope.sectionId) parts.push(`section_id=${scope.sectionId}`);
   if (scope.blockIds && scope.blockIds.length) parts.push(`block_ids=${scope.blockIds.join(',')}`);
+  if (isForce) parts.push('force=1');
   parts.push(']');
 
+  const actionVerb = isForce ? '重新翻译并覆盖' : '翻译';
   const msg = [
     parts.join(' '),
     engine === 'agent_flash'
-      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
-      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
+      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体${actionVerb}《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
+      : `请帮我${actionVerb}论文《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
   ].join('\n');
 
   const ok = await sendToAgent(msg);
-  if (ok) showToast(`已请求翻译「${scope.label}」（${engine === 'agent_flash' ? 'Flash 轻量通道' : '主对话通道'}），完成后自动显示中文`);
+  if (ok) showToast(`已请求${isForce ? '重译' : '翻译'}「${scope.label}」（${engine === 'agent_flash' ? 'Flash 轻量通道' : '主对话通道'}），完成后自动更新中文`);
 }
 
 async function requestSynthesisReport(kind: 'review' | 'reading_notes'): Promise<void> {
@@ -2579,11 +2587,12 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
             ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
                 <button class="mini-btn" data-action="add-direct-note" data-kind="figure" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml((blk.captionEn || blk.en).slice(0, 42))}">✎ 对此图做笔记</button>
                 ${canEditTex ? `<button class="mini-btn" data-action="toggle-edit-tex" data-block-id="${escHtml(blk.id)}">&lt;/&gt; 源码/微调</button>` : ''}
+                ${blk.captionZh ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}" data-force="1" title="重新翻译此图注（原样保留 \\cite / \\ref / 公式）">🔄 重译图注</button>` : ''}
               </div>`
             : ''
         }
         ${!readOnly ? renderTexInlineEditor(blk) : ''}
-        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.captionZh, bibEntries: doc.bibEntries }) : ''}
+        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.captionZh, bibEntries: doc.bibEntries, defaultViewMode: state.proposalViewMode, hunkViewModes: state.proposalHunkViewModes }) : ''}
       </div>
     `;
   }
@@ -2606,6 +2615,7 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
           ? `
         <div class="block-toolbar">
           <span style="font-size:10.5px;color:var(--text-soft);margin-right:auto;font-family:monospace;">${escHtml(blk.id)}${blk.sourceSpan ? ` · L${blk.sourceSpan.startLine}` : ''}</span>
+          ${blk.zh && isBlockTranslatable(blk) ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}" data-force="1" title="重新翻译此段（原样保留 \\cite / \\ref / 公式）">🔄 重译</button>` : ''}
           <button class="mini-btn" data-action="toggle-edit-tex" data-block-id="${escHtml(blk.id)}">${state.editingTexBlockId === blk.id ? '收起源码' : '&lt;/&gt; 源码/微调'}</button>
           <button class="mini-btn" data-action="quick-revise-block" data-block-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}">✨ 请 Agent 改此段</button>
           <button class="mini-btn" data-action="add-direct-note" data-kind="block" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">✎ 批注</button>
@@ -2619,6 +2629,8 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
               oldZh: blk.zh,
               bibEntries: doc.bibEntries,
               filter: 'replace',
+              defaultViewMode: state.proposalViewMode,
+              hunkViewModes: state.proposalHunkViewModes,
             })
           : (() => {
               const staleBanner =
@@ -2660,7 +2672,7 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
             })()
       }
       ${!readOnly ? renderTexInlineEditor(blk) : ''}
-      ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.zh, bibEntries: doc.bibEntries, filter: 'insert_after' }) : ''}
+      ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.zh, bibEntries: doc.bibEntries, filter: 'insert_after', defaultViewMode: state.proposalViewMode, hunkViewModes: state.proposalHunkViewModes }) : ''}
     </div>
   `;
 }
@@ -2760,7 +2772,7 @@ function renderReaderTab(): string {
           ? `<div class="notice-banner notice-warn">🛡 ${escHtml(doc.promptInjectionNotice)}</div>`
           : ''
       }
-      ${!readOnly && isLatex ? renderProposalStickyBar(state.proposals) : ''}
+      ${!readOnly && isLatex ? renderProposalStickyBar(state.proposals, state.proposalViewMode) : ''}
 
       <div class="card">
         <h1 class="paper-title-en">${escHtml(doc.titleEn)}</h1>
@@ -2852,7 +2864,9 @@ function renderReaderTab(): string {
                           ${
                             hasUntranslated
                               ? `<button class="mini-btn" data-action="translate-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}">🌐 译本节</button>`
-                              : ''
+                              : sec.blocks.some((b) => isBlockTranslatable(b))
+                                ? `<button class="mini-btn" data-action="translate-section" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml(sec.titleEn)}" data-force="1" title="按最新规则重新翻译本节全部段落">🔄 重译本节</button>`
+                                : ''
                           }
                         </div>`
                       : ''
@@ -2863,7 +2877,7 @@ function renderReaderTab(): string {
               ${sec.blocks.map((blk) => renderBlock(blk, sec, doc, readOnly)).join('')}
               ${(() => {
                 const secProps = !readOnly
-                  ? renderInlineProposalsForSection(sec.id, state.proposals, state.expandedProposalIds, { bibEntries: doc.bibEntries })
+                  ? renderInlineProposalsForSection(sec.id, state.proposals, state.expandedProposalIds, { bibEntries: doc.bibEntries, defaultViewMode: state.proposalViewMode, hunkViewModes: state.proposalHunkViewModes })
                   : '';
                 if (secProps) return secProps;
                 if (isLatex && sec.blocks.length === 0 && !readOnly) {
@@ -4313,6 +4327,31 @@ document.addEventListener('click', async (e) => {
       render();
       break;
     }
+    case 'set-proposal-view-all': {
+      state.proposalViewMode = actEl.dataset.mode === 'split' ? 'split' : 'inline';
+      state.proposalHunkViewModes = {};
+      for (const k of Array.from(state.expandedProposalIds)) {
+        if (k.startsWith('raw:')) state.expandedProposalIds.delete(k);
+      }
+      render();
+      break;
+    }
+    case 'set-proposal-view-hunk': {
+      const hunkId = actEl.dataset.hunkId!;
+      const mode = (actEl.dataset.mode as ProposalViewMode) || 'inline';
+      state.proposalHunkViewModes[hunkId] = mode;
+      if (mode === 'raw') state.expandedProposalIds.add(`raw:${hunkId}`);
+      else state.expandedProposalIds.delete(`raw:${hunkId}`);
+      render();
+      break;
+    }
+    case 'toggle-proposal-before': {
+      const key = `hide-before:${actEl.dataset.hunkId!}`;
+      if (state.expandedProposalIds.has(key)) state.expandedProposalIds.delete(key);
+      else state.expandedProposalIds.add(key);
+      render();
+      break;
+    }
     case 'toggle-proposal-raw': {
       const key = `raw:${actEl.dataset.hunkId!}`;
       if (state.expandedProposalIds.has(key)) state.expandedProposalIds.delete(key);
@@ -5424,12 +5463,14 @@ document.addEventListener('click', async (e) => {
         sectionId: actEl.dataset.secId,
         blockIds: actEl.dataset.blockId ? [actEl.dataset.blockId] : undefined,
         label: actEl.dataset.blockId || '当前段落',
+        force: actEl.dataset.force === '1',
       });
       break;
     case 'translate-section':
       await requestTranslation({
         sectionId: actEl.dataset.secId || undefined,
         label: actEl.dataset.label || '当前章节',
+        force: actEl.dataset.force === '1',
       });
       break;
     case 'open-synth':
