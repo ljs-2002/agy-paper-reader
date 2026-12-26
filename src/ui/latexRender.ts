@@ -94,11 +94,8 @@ export function renderAcademicText(
     const pills = keys.map((k) => {
       const entry = bibEntries?.[k];
       const missing = bibEntries && Object.keys(bibEntries).length > 0 && !entry;
-      const tip = entry
-        ? `${entry.title || k}${entry.author ? ` — ${entry.author}` : ''}${entry.year ? ` (${entry.year})` : ''}${entry.venue ? `, ${entry.venue}` : ''}`
-        : `未在 .bib 中找到条目: ${k}`;
       const shortLabel = entry?.year ? `${k.slice(0, 18)}` : k.slice(0, 22);
-      return `<span class="cite-pill${missing ? ' cite-missing' : ''}" data-cite-key="${escHtml(k)}" title="${escHtml(tip)}">[${escHtml(shortLabel)}]</span>`;
+      return `<span class="cite-pill${missing ? ' cite-missing' : ''}" data-cite-key="${escHtml(k)}">[${escHtml(shortLabel)}]</span>`;
     });
     return stash(pills.join(' '));
   });
@@ -107,19 +104,48 @@ export function renderAcademicText(
   src = src.replace(/\\(eq)?ref\{([^}]+)\}/g, (_m, isEq, lbl) => {
     const label = String(lbl).trim();
     const display = isEq ? `(${label})` : label;
-    return stash(`<span class="ref-pill" title="LaTeX 引用: ${escHtml(label)}">${escHtml(display)}</span>`);
+    return stash(`<span class="ref-pill" data-ref-label="${escHtml(label)}">${escHtml(display)}</span>`);
   });
 
-  // 5. Escape remaining plain text and apply light inline styles
+  // Remove LaTeX non-breaking space tilde left right before \cite / \ref (e.g. "第~\ref{...}节")
+  src = src.replace(/~(?=@@SLOT_)/g, ' ');
+
+  // 5. Unwrap simple residual LaTeX formatting commands (e.g. if a translator left \textbf{...})
+  for (let pass = 0; pass < 2; pass++) {
+    src = src.replace(/\\textbf\{([^{}]*)\}/g, '**$1**');
+    src = src.replace(/\\(?:textit|emph)\{([^{}]*)\}/g, '*$1*');
+    src = src.replace(/\\texttt\{([^{}]*)\}/g, '`$1`');
+  }
+
+  // Normalize inline bullet separators collapsed by translators (e.g. "。• **Title**")
+  src = src.replace(/([。！？.!?;；:])[ \t]*•[ \t]+/g, '$1\n\n• ');
+  src = src.replace(/(?<!\n)\n•[ \t]+/g, '\n\n• ');
+
+  // 6. Escape remaining plain text and apply light inline styles
   let html = escHtml(src);
   html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
-  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
+  html = html.replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, '<em>$1</em>');
   html = html.replace(/\n/g, '<br/>');
 
-  // 6. Restore stashed KaTeX / cite / ref widgets
+  // 7. Restore stashed KaTeX / cite / ref widgets
   html = html.replace(/@@SLOT_(\d+)@@/g, (_m, idx) => slots[Number(idx)] || '');
   return html;
+}
+
+/**
+ * Split a multi-bullet or multi-paragraph block into aligned sub-paragraphs.
+ * Normalizes collapsed inline bullet separators (e.g. "。• **Title**") first.
+ */
+export function splitAlignedSubParagraphs(text: string): string[] {
+  if (!text) return [];
+  const normalized = text
+    .replace(/([。！？.!?;；:])[ \t]*•[ \t]+/g, '$1\n\n• ')
+    .replace(/(?<!\n)\n•[ \t]+/g, '\n\n• ');
+  return normalized
+    .split(/\r?\n[ \t]*\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -131,16 +157,19 @@ export function renderAcademicText(
 export function renderDiffTokensHtml(
   tokens: DiffToken[],
   mode: 'inline' | 'old' | 'new',
+  opts?: { bibEntries?: Record<string, BibEntry>; raw?: boolean },
 ): string {
   if (!tokens || tokens.length === 0) return '';
+  const renderSeg = (txt: string): string =>
+    opts?.raw ? escHtml(txt).replace(/\n/g, '<br/>') : renderAcademicText(txt, opts?.bibEntries);
   const parts: string[] = [];
   for (const t of tokens) {
     if (t.op === 'eq') {
-      parts.push(escHtml(t.text).replace(/\n/g, '<br/>'));
+      parts.push(renderSeg(t.text));
     } else if (t.op === 'del' && (mode === 'inline' || mode === 'old')) {
-      parts.push(`<del class="diff-del">${escHtml(t.text).replace(/\n/g, '<br/>')}</del>`);
+      parts.push(`<del class="diff-del">${renderSeg(t.text)}</del>`);
     } else if (t.op === 'ins' && (mode === 'inline' || mode === 'new')) {
-      parts.push(`<ins class="diff-ins">${escHtml(t.text).replace(/\n/g, '<br/>')}</ins>`);
+      parts.push(`<ins class="diff-ins">${renderSeg(t.text)}</ins>`);
     }
   }
   return parts.join('');

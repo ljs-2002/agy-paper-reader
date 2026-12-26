@@ -1338,6 +1338,500 @@ We motivate online adaptation under traffic drift.
     assert.equal(introAfter.blocks.length, 2);
     assert.ok(introAfter.blocks[1].en.includes('key contributions are threefold'));
     assert.equal(introAfter.blocks[1].zh, '我们的主要贡献有三个方面，并在四种漂移场景下完成验证。');
+
+    // Test 1-block -> 3-paragraph replace proposal syncing 3 ZH paragraphs 1-to-1
+    const s6 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: '扩写为三段式正文',
+            variants: [
+              {
+                id: 'v1',
+                label: '方案 A',
+                hunks: [
+                  {
+                    operation: 'replace',
+                    block_id: introBlkId,
+                    proposed_tex: [
+                      'Paragraph one defines the threat model clearly.',
+                      'Paragraph two characterizes real-world traffic drift.',
+                      'Paragraph three previews our online adaptation framework.',
+                    ].join('\n\n'),
+                    proposed_zh: [
+                      '第一段清晰定义了威胁模型。',
+                      '第二段刻画了真实世界的流量漂移。',
+                      '第三段概述了我们的在线适应框架。',
+                    ].join('\n\n'),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const batch3 = s6.get(3).result.structuredContent.batches.find((b) => b.title === '扩写为三段式正文');
+    const hunk3Id = batch3.variants[0].hunks[0].id;
+
+    const s7 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'app_accept_proposal_hunk',
+          arguments: { paper_id: paperId, batch_id: batch3.id, variant_id: 'v1', hunk_id: hunk3Id },
+        },
+      },
+    ]);
+    const introExpanded = s7.get(2).result.structuredContent.paper.sections.find((s) => s.id === introSec.id);
+    assert.equal(introExpanded.blocks.length, 4);
+    assert.equal(introExpanded.blocks[0].zh, '第一段清晰定义了威胁模型。');
+    assert.equal(introExpanded.blocks[1].zh, '第二段刻画了真实世界的流量漂移。');
+    assert.equal(introExpanded.blocks[2].zh, '第三段概述了我们的在线适应框架。');
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});
+
+test('Block-ID shift ghost prevention, partial multi-paragraph ZH sync, reload auto-repair, and extended BibTeX fields', async () => {
+  const dataDir = makeTempDir('pr-data-shift-repair-');
+  const projDir = makeTempDir('pr-latex-shift-repair-');
+  try {
+    fs.writeFileSync(
+      path.join(projDir, 'refs.bib'),
+      `@inproceedings{demo2025vega,
+  title={Online Adaptation Under Real-World Traffic Drift},
+  author={Alice Smith and Bob Lee},
+  booktitle={Proceedings of CCS},
+  year={2025},
+  pages={101--118},
+  doi={10.1145/1234567.1234568},
+  abstract={We study label-free online adaptation for website fingerprinting.}
+}
+`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projDir, 'main.tex'),
+      `\\documentclass{article}
+\\title{Shift Repair Test}
+\\begin{document}
+\\section{Introduction}
+In summary, our contributions are fourfold \\cite{demo2025vega}.
+
+First contribution is our adaptive normalization framework for streaming drift.
+\\bibliographystyle{plain}
+\\bibliography{refs}
+\\end{document}
+`,
+      'utf8',
+    );
+
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_import_latex_project', arguments: { project_dir: projDir } },
+      },
+    ]);
+    const paper = s1.get(2).result.structuredContent.paper;
+    const paperId = paper.paperId;
+
+    // Extended BibTeX fields extracted
+    const bib = paper.bibEntries.demo2025vega;
+    assert.ok(bib, 'BibTeX entry demo2025vega must be parsed');
+    assert.equal(bib.pages, '101--118');
+    assert.equal(bib.doi, '10.1145/1234567.1234568');
+    assert.ok(bib.abstract?.includes('label-free online adaptation'));
+
+    const intro = paper.sections.find((s) => s.titleEn.includes('Introduction'));
+    const b1 = intro.blocks[0];
+    const b2 = intro.blocks[1];
+
+    // Translate existing b1 and b2
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'update_translations',
+          arguments: {
+            paper_id: paperId,
+            paragraphs: {
+              [b1.id]: '综上所述，本文的主要贡献有四个方面。',
+              [b2.id]: '第一项贡献是我们面向流式漂移的自适应归一化框架。',
+            },
+          },
+        },
+      },
+      // Propose 3-paragraph replace on b1 (2 new + original b1), supplying ONLY 2 new ZH paragraphs
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: '补全前两段引言',
+            variants: [
+              {
+                id: 'v1',
+                label: '方案 A',
+                hunks: [
+                  {
+                    operation: 'replace',
+                    block_id: b1.id,
+                    proposed_tex: [
+                      'Website fingerprinting attacks infer visited websites over Tor.',
+                      'Real-world traffic drift continuously degrades static classifiers.',
+                      'In summary, our contributions are fourfold \\cite{demo2025vega}.',
+                    ].join('\n\n'),
+                    proposed_zh: [
+                      '网站指纹攻击可推断用户在 Tor 上访问的网站。',
+                      '真实世界的流量漂移会持续降低静态分类器性能。',
+                    ].join('\n\n'),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId } },
+      },
+    ]);
+
+    const batch = s2.get(4).result.structuredContent.batches[0];
+    const s3 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'app_accept_proposal_hunk',
+          arguments: {
+            paper_id: paperId,
+            batch_id: batch.id,
+            variant_id: 'v1',
+            hunk_id: batch.variants[0].hunks[0].id,
+          },
+        },
+      },
+    ]);
+
+    const introAfter = s3.get(2).result.structuredContent.paper.sections.find((s) => s.id === intro.id);
+    assert.equal(introAfter.blocks.length, 4);
+    assert.equal(introAfter.blocks[0].zh, '网站指纹攻击可推断用户在 Tor 上访问的网站。');
+    assert.equal(introAfter.blocks[1].zh, '真实世界的流量漂移会持续降低静态分类器性能。');
+    assert.equal(introAfter.blocks[2].zh, '综上所述，本文的主要贡献有四个方面。');
+    assert.equal(introAfter.blocks[3].zh, '第一项贡献是我们面向流式漂移的自适应归一化框架。');
+    assert.ok(introAfter.blocks.every((b) => !b.zhStale), 'No shifted or new block should be falsely marked stale');
+
+    // Simulate legacy corrupted paper.json (crammed multi-para b0.zh + stale duplicated ghost on b1.zh matching b3.zh)
+    const pjPath = path.join(dataDir, 'papers', paperId, 'paper.json');
+    const zhCachePath = path.join(dataDir, 'papers', paperId, 'zh-by-hash.json');
+    const corrupted = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const cIntro = corrupted.sections.find((s) => s.id === intro.id);
+    cIntro.blocks[0].zh = '网站指纹攻击可推断用户在 Tor 上访问的网站。\n\n真实世界的流量漂移会持续降低静态分类器性能。';
+    cIntro.blocks[1].zh = '第一项贡献是我们面向流式漂移的自适应归一化框架。';
+    cIntro.blocks[1].zhForEnHash = cIntro.blocks[3].enHash;
+    cIntro.blocks[1].zhStale = true;
+    fs.writeFileSync(pjPath, JSON.stringify(corrupted, null, 2), 'utf8');
+    // Clear hash cache for new b0/b1 so reload exercises self-heal directly
+    const zhMap = JSON.parse(fs.readFileSync(zhCachePath, 'utf8'));
+    delete zhMap[cIntro.blocks[0].enHash];
+    delete zhMap[cIntro.blocks[1].enHash];
+    fs.writeFileSync(zhCachePath, JSON.stringify(zhMap, null, 2), 'utf8');
+
+    const s4 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_reload_latex', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const repairedIntro = s4.get(2).result.structuredContent.paper.sections.find((s) => s.id === intro.id);
+    assert.equal(repairedIntro.blocks[0].zh, '网站指纹攻击可推断用户在 Tor 上访问的网站。');
+    assert.equal(repairedIntro.blocks[1].zh, '真实世界的流量漂移会持续降低静态分类器性能。');
+    assert.equal(repairedIntro.blocks[1].zhStale, false);
+    assert.equal(repairedIntro.blocks[3].zh, '第一项贡献是我们面向流式漂移的自适应归一化框架。');
+
+    // Now test auto-heal on app_get_paper (NO manual reload needed!):
+    // Case 1: crammed b0.zh + non-matching stale b1.zh
+    const c2 = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const c2Intro = c2.sections.find((s) => s.id === intro.id);
+    c2Intro.blocks[0].zh = '网站指纹攻击可推断用户在 Tor 上访问的网站。\n\n真实世界的流量漂移会持续降低静态分类器性能。';
+    c2Intro.blocks[1].zh = '旧的无关过期译文，不应该阻止自动拆分。';
+    c2Intro.blocks[1].zhStale = true;
+    fs.writeFileSync(pjPath, JSON.stringify(c2, null, 2), 'utf8');
+
+    const s5 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const autoHealed1 = s5.get(2).result.structuredContent.paper.sections.find((s) => s.id === intro.id);
+    assert.equal(autoHealed1.blocks[0].zh, '网站指纹攻击可推断用户在 Tor 上访问的网站。');
+    assert.equal(autoHealed1.blocks[1].zh, '真实世界的流量漂移会持续降低静态分类器性能。');
+    assert.equal(autoHealed1.blocks[1].zhStale, false);
+
+    // Case 2: crammed b0.zh + already matching non-stale b1.zh -> trim b0.zh while preserving b1.zh
+    const c3 = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const c3Intro = c3.sections.find((s) => s.id === intro.id);
+    c3Intro.blocks[0].zh = '网站指纹攻击可推断用户在 Tor 上访问的网站。\n\n真实世界的流量漂移会持续降低静态分类器性能。';
+    c3Intro.blocks[1].zh = '真实世界的流量漂移会持续降低静态分类器性能。';
+    c3Intro.blocks[1].zhStale = false;
+    fs.writeFileSync(pjPath, JSON.stringify(c3, null, 2), 'utf8');
+
+    const s6 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const autoHealed2 = s6.get(2).result.structuredContent.paper.sections.find((s) => s.id === intro.id);
+    assert.equal(autoHealed2.blocks[0].zh, '网站指纹攻击可推断用户在 Tor 上访问的网站。');
+    assert.equal(autoHealed2.blocks[1].zh, '真实世界的流量漂移会持续降低静态分类器性能。');
+    assert.equal(autoHealed2.blocks[1].zhStale, false);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch notes upsert, multi-note proposal linkage, auto-clear on accept, preserve on dismiss, and bulk delete', async () => {
+  const dataDir = makeTempDir('pr-batch-notes-data-');
+  const projDir = makeTempDir('pr-batch-notes-proj-');
+  try {
+    createSampleLatexProject(projDir, false);
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'import_latex_project', arguments: { project_dir: projDir } },
+      },
+    ]);
+    const imported = s1.get(2).result.structuredContent;
+    const paperId = imported.paperId;
+
+    const s1b = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const paper = s1b.get(2).result.structuredContent.paper;
+    const intro = paper.sections.find((s) => s.titleEn.includes('Introduction'));
+    const b0 = intro.blocks[0];
+    const b1 = intro.blocks[1];
+    const now = new Date().toISOString();
+
+    const makeNote = (id, blockId, comment, status = 'draft') => ({
+      id,
+      type: 'section',
+      targetKind: 'block',
+      targetId: blockId,
+      sectionId: intro.id,
+      sectionLabel: 'Introduction',
+      tagId: 'revise',
+      highlights: [],
+      comment,
+      messages: [],
+      status,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const n1 = makeNote('n_batch_1', b0.id, 'Refine first sentence.');
+    const n2 = makeNote('n_batch_2', b1.id, 'Tighten latency claim.');
+    const n3 = makeNote('n_batch_3', b0.id, 'Keep this draft note.');
+
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_save_notes_batch', arguments: { paper_id: paperId, notes: [n1, n2, n3] } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: 'Batch revision for n1 and n2',
+            note_ids: [n1.id, n2.id],
+            variants: [
+              {
+                id: 'v1',
+                label: 'Plan A',
+                hunks: [
+                  {
+                    block_id: b0.id,
+                    note_id: n1.id,
+                    proposed_tex: 'Modern web graphs demand scalable reasoning \\cite{smith2025fast}.',
+                    proposed_zh: '现代网页图需要可扩展的推理方法 \\cite{smith2025fast}。',
+                  },
+                  {
+                    block_id: b1.id,
+                    note_id: n2.id,
+                    proposed_tex: 'ModularGraph lowers latency by 3x on billion-edge graphs.',
+                    proposed_zh: 'ModularGraph 在十亿边图上将延迟降低 3 倍。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: 'Dismissed proposal for n3',
+            note_id: n3.id,
+            variants: [
+              {
+                id: 'v1',
+                label: 'Plan B',
+                hunks: [
+                  {
+                    block_id: b0.id,
+                    proposed_tex: 'Dismissed wording.',
+                    proposed_zh: '被放弃的改写。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'list_paper_notes', arguments: { paper_id: paperId } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId } },
+      },
+    ]);
+
+    const notesAfterProp = JSON.parse(s2.get(5).result.content[0].text).notes;
+    assert.equal(notesAfterProp.find((x) => x.id === n1.id).status, 'answered');
+    assert.equal(notesAfterProp.find((x) => x.id === n2.id).status, 'answered');
+    assert.equal(notesAfterProp.find((x) => x.id === n3.id).status, 'answered');
+
+    const props = s2.get(6).result.structuredContent.batches;
+    const acceptBatch = props.find((b) => b.title.includes('n1 and n2'));
+    const dismissBatch = props.find((b) => b.title.includes('Dismissed'));
+
+    // Dismissing a proposal must NOT delete its linked note
+    const s3 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_dismiss_proposal_batch', arguments: { paper_id: paperId, batch_id: dismissBatch.id } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_paper_notes', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const notesAfterDismiss = JSON.parse(s3.get(3).result.content[0].text).notes;
+    assert.ok(notesAfterDismiss.some((x) => x.id === n3.id), 'Dismissing a proposal must keep n3');
+
+    // Accepting the batch proposal MUST automatically clear n1 and n2 from notes.json
+    const s4 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_accept_proposal_batch', arguments: { paper_id: paperId, batch_id: acceptBatch.id } },
+      },
+    ]);
+    const acceptRes = s4.get(2).result.structuredContent;
+    assert.deepEqual([...acceptRes.clearedNoteIds].sort(), [n1.id, n2.id].sort());
+    assert.equal(acceptRes.notes.length, 1);
+    assert.equal(acceptRes.notes[0].id, n3.id);
+
+    // Add a fresh draft note n4, then bulk-delete answered note n3 while preserving draft n4
+    const n4 = makeNote('n_batch_4', b0.id, 'Fresh draft note.');
+    const s5 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_save_note', arguments: { paper_id: paperId, note: n4 } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'app_delete_notes', arguments: { paper_id: paperId, note_ids: [n3.id] } },
+      },
+    ]);
+    const delRes = s5.get(3).result.structuredContent;
+    assert.deepEqual(delRes.deletedIds, [n3.id]);
+    assert.equal(delRes.notes.length, 1);
+    assert.equal(delRes.notes[0].id, n4.id);
+    assert.equal(delRes.notes[0].status, 'draft');
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(projDir, { recursive: true, force: true });

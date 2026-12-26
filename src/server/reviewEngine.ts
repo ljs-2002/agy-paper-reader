@@ -684,7 +684,8 @@ export class ReviewAndTranslationEngine {
 
     const systemPrompt = [
       'You are a fast, accurate academic translator (English -> Simplified Chinese).',
-      'Preserve technical terms, math formulas ($...$), citation tags, and rigorous academic tone.',
+      'Preserve technical terms, math formulas ($...$), and rigorous academic tone.',
+      'ALWAYS keep exact LaTeX \\cite{...}, \\ref{...}, \\eqref{...}, and math ($...$) commands verbatim in the Chinese output so interactive citation pills render identically on the Chinese side.',
       glossary,
       'Return ONLY a valid JSON object: { "translations": { "<blockId>": "<Chinese>" }, "sectionTitles": { "<sectionId>": "<Chinese>" } }',
     ]

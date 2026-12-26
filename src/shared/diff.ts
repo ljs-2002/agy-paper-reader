@@ -7,7 +7,7 @@ import { ContentBlock, DiffBlockPair, DiffToken, PaperDocument } from './types.j
 export function tokenizeForDiff(text: string): string[] {
   if (!text) return [];
   const tokens: string[] = [];
-  const re = /(\\[a-zA-Z@]+\*?|[A-Za-z0-9_]+(?:['’-][A-Za-z0-9_]+)*|[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]|\s+|[^\sA-Za-z0-9_\u4e00-\u9fff])/g;
+  const re = /(\\cite(?:p|t|alp|alt|year|author)?\*?(?:\[[^\]]*\])*\{[^}]+\}|\\(?:eq)?ref\{[^}]+\}|\\[a-zA-Z@]+\*?|[A-Za-z0-9_]+(?:['’-][A-Za-z0-9_]+)*|[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]|\s+|[^\sA-Za-z0-9_\u4e00-\u9fff])/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     tokens.push(m[0]);

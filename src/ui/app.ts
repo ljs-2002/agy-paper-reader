@@ -45,6 +45,7 @@ import {
 } from '../shared/types.js';
 import {
   formatBeijingTime,
+  hasPendingReplaceProposal,
   parseDeadlineInputToUtcIso,
   renderCompileDropdownMenu,
   renderDiffView,
@@ -53,7 +54,7 @@ import {
   renderProposalStickyBar,
   renderWritingSubbar,
 } from './diffAndProposals.js';
-import { renderAcademicText, renderEquationBlock } from './latexRender.js';
+import { renderAcademicText, renderEquationBlock, splitAlignedSubParagraphs } from './latexRender.js';
 import { escHtml, renderMarkdown } from './markdown.js';
 import {
   renderApiAndTranslationModalBody,
@@ -93,6 +94,8 @@ interface UiState {
   drawerOpen: boolean;
   drawerTab: DrawerTab;
   backgroundAsk: boolean;
+  autoClearAnsweredWrite: boolean;
+  autoClearAnsweredRead: boolean;
   settings: ReaderSettings;
   library: PaperSummary[];
   activePaperId: string | null;
@@ -138,7 +141,6 @@ interface UiState {
   filterStatus: 'all' | 'unanswered' | 'answered';
   appendTargetNoteId: string | null;
   activeNoteId: string | null;
-  expandedInlineIds: Set<string>;
   collapsedMsgIds: Set<string>;
   figureCache: Record<string, string>;
   loadingFigures: Set<string>;
@@ -176,6 +178,8 @@ const state: UiState = {
   drawerOpen: true,
   drawerTab: 'notes',
   backgroundAsk: false,
+  autoClearAnsweredWrite: true,
+  autoClearAnsweredRead: false,
   settings: { ...DEFAULT_SETTINGS },
   library: [],
   activePaperId: null,
@@ -217,7 +221,6 @@ const state: UiState = {
   filterStatus: 'all',
   appendTargetNoteId: null,
   activeNoteId: null,
-  expandedInlineIds: new Set<string>(),
   collapsedMsgIds: new Set<string>(),
   figureCache: {},
   loadingFigures: new Set<string>(),
@@ -273,6 +276,7 @@ function getPapersForMode(mode: WorkspaceMode): PaperSummary[] {
 const appRoot = document.getElementById('app') as HTMLElement;
 const selToolbar = document.getElementById('selToolbar') as HTMLElement;
 const compileMenu = document.getElementById('compileMenu') as HTMLElement;
+const citePopover = document.getElementById('citePopover') as HTMLElement;
 const appendPicker = document.getElementById('appendPicker') as HTMLElement;
 const appendPickerList = document.getElementById('appendPickerList') as HTMLElement;
 const genericModal = document.getElementById('genericModal') as HTMLElement;
@@ -339,6 +343,241 @@ function closeLightboxModal(): void {
   lightboxModal.classList.remove('open');
   syncModalScrollLock();
 }
+
+let citeHoverTimer: number | null = null;
+let citeHideTimer: number | null = null;
+let citePinned = false;
+let activeCiteKey: string | null = null;
+
+function formatBibAuthors(raw?: string): string {
+  if (!raw) return '';
+  const list = raw
+    .split(/\s+and\s+/i)
+    .map((a) => a.replace(/[{}]/g, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (list.length === 0) return '';
+  if (list.length <= 6) return list.join(', ');
+  return `${list.slice(0, 5).join(', ')} et al. (共 ${list.length} 位作者)`;
+}
+
+function buildBibExternalUrl(entry?: { url?: string; doi?: string }): string | null {
+  if (!entry) return null;
+  if (entry.url && /^https?:\/\//i.test(entry.url.trim())) return entry.url.trim();
+  if (entry.doi) {
+    const clean = entry.doi.trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+    if (clean) return `https://doi.org/${clean}`;
+  }
+  return null;
+}
+
+function formatPlainCitation(entry: { key: string; author?: string; year?: string; title?: string; venue?: string; pages?: string }): string {
+  const parts: string[] = [];
+  if (entry.author) parts.push(formatBibAuthors(entry.author));
+  if (entry.year) parts.push(`(${entry.year})`);
+  if (entry.title) parts.push(`${entry.title}.`);
+  if (entry.venue) parts.push(`${entry.venue}${entry.pages ? `, pp. ${entry.pages}` : ''}.`);
+  return parts.join(' ') || entry.key;
+}
+
+function closeCitePopover(): void {
+  if (citeHoverTimer !== null) {
+    window.clearTimeout(citeHoverTimer);
+    citeHoverTimer = null;
+  }
+  if (citeHideTimer !== null) {
+    window.clearTimeout(citeHideTimer);
+    citeHideTimer = null;
+  }
+  citePinned = false;
+  activeCiteKey = null;
+  citePopover.classList.remove('open', 'is-missing', 'is-ref');
+}
+
+function scheduleHideCitePopover(delayMs = 220): void {
+  if (citePinned) return;
+  if (citeHideTimer !== null) window.clearTimeout(citeHideTimer);
+  citeHideTimer = window.setTimeout(() => {
+    if (!citePinned) closeCitePopover();
+  }, delayMs);
+}
+
+function positionCitePopover(anchorEl: HTMLElement): void {
+  const rect = anchorEl.getBoundingClientRect();
+  citePopover.classList.add('open');
+  const popRect = citePopover.getBoundingClientRect();
+  const popW = popRect.width || 380;
+  const popH = popRect.height || 180;
+  const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
+  const showBelow = rect.bottom + 8 + popH <= window.innerHeight - 10 || rect.top < popH + 20;
+  const top = showBelow ? Math.min(window.innerHeight - popH - 10, rect.bottom + 8) : Math.max(10, rect.top - popH - 8);
+  citePopover.style.left = `${left}px`;
+  citePopover.style.top = `${top}px`;
+}
+
+function showCitePopover(anchorEl: HTMLElement, key: string, pin = false): void {
+  if (citeHideTimer !== null) {
+    window.clearTimeout(citeHideTimer);
+    citeHideTimer = null;
+  }
+  const entry = state.paper?.bibEntries?.[key];
+  citePinned = pin;
+  activeCiteKey = `cite:${key}`;
+  citePopover.classList.remove('is-missing', 'is-ref');
+
+  if (!entry) {
+    citePopover.classList.add('is-missing');
+    citePopover.innerHTML = `
+      <div class="cite-pop-head">
+        <span class="cite-type-pill">未找到条目</span>
+        <span class="cite-pop-key">${escHtml(key)}</span>
+        ${pin ? `<button class="mini-btn" style="margin-left:auto;" data-action="close-cite-popover">✕</button>` : ''}
+      </div>
+      <div class="cite-pop-authors">未在当前工程已解析的 <code>.bib</code> 文件中找到键 <code>${escHtml(key)}</code>。</div>
+      <div class="cite-pop-actions">
+        <button class="mini-btn" data-action="copy-cite-cmd" data-cite-key="${escHtml(key)}">📋 复制 \\cite</button>
+      </div>
+    `;
+    positionCitePopover(anchorEl);
+    return;
+  }
+
+  const authors = formatBibAuthors(entry.author);
+  const extUrl = buildBibExternalUrl(entry);
+  const typeLabel = entry.type ? entry.type.toUpperCase() : 'REF';
+  citePopover.innerHTML = `
+    <div class="cite-pop-head">
+      <span class="cite-type-pill">${escHtml(typeLabel)}</span>
+      ${entry.year ? `<span class="cite-year-pill">${escHtml(entry.year)}</span>` : ''}
+      <span class="cite-pop-key" title="${escHtml(key)}">${escHtml(key)}</span>
+      ${pin ? `<button class="mini-btn" style="margin-left:auto;" data-action="close-cite-popover">✕</button>` : ''}
+    </div>
+    <div class="cite-pop-title">${escHtml(entry.title || key)}</div>
+    ${authors ? `<div class="cite-pop-authors">👤 ${escHtml(authors)}</div>` : ''}
+    ${
+      entry.venue || entry.pages
+        ? `<div class="cite-pop-venue">📘 ${escHtml(entry.venue || '')}${entry.pages ? `${entry.venue ? ' · ' : ''}pp. ${escHtml(entry.pages)}` : ''}</div>`
+        : ''
+    }
+    ${entry.abstract ? `<div class="cite-pop-abs">${escHtml(entry.abstract)}</div>` : ''}
+    <div class="cite-pop-actions">
+      <button class="mini-btn" data-action="copy-cite-cmd" data-cite-key="${escHtml(key)}">📋 复制 \\cite</button>
+      <button class="mini-btn" data-action="copy-cite-formatted" data-cite-key="${escHtml(key)}">📝 复制引文</button>
+      ${
+        extUrl
+          ? `<a class="mini-btn" href="${escHtml(extUrl)}" data-action="open-external-url" data-url="${escHtml(extUrl)}" style="text-decoration:none;">🔗 ${entry.doi ? '打开 DOI' : '打开链接'}</a>`
+          : ''
+      }
+    </div>
+  `;
+  positionCitePopover(anchorEl);
+}
+
+function showRefPopover(anchorEl: HTMLElement, label: string, pin = false): void {
+  if (citeHideTimer !== null) {
+    window.clearTimeout(citeHideTimer);
+    citeHideTimer = null;
+  }
+  citePinned = pin;
+  activeCiteKey = `ref:${label}`;
+  citePopover.classList.remove('is-missing');
+  citePopover.classList.add('is-ref');
+
+  let targetElId = '';
+  let targetTitle = label;
+  let snippet = '';
+  let typeLabel = '交叉引用';
+  if (state.paper) {
+    for (const sec of state.paper.sections) {
+      if (sec.rawHeadingTex && sec.rawHeadingTex.includes(`\\label{${label}}`)) {
+        targetElId = `sec-${sec.id}`;
+        targetTitle = sec.titleEn;
+        typeLabel = '章节引用';
+        break;
+      }
+      for (const blk of sec.blocks) {
+        const labels = Array.isArray(blk.meta?.labels) ? (blk.meta.labels as string[]) : [];
+        if (labels.includes(label) || (blk.rawTex && blk.rawTex.includes(`\\label{${label}}`))) {
+          targetElId = `blk-${blk.id}`;
+          targetTitle = sec.titleEn;
+          typeLabel =
+            blk.type === 'figure'
+              ? '图表引用'
+              : blk.type === 'table'
+                ? '表格引用'
+                : blk.type === 'equation'
+                  ? '公式引用'
+                  : '段落引用';
+          snippet = (blk.captionZh || blk.captionEn || blk.zh || blk.en || '').replace(/\s+/g, ' ').slice(0, 140);
+          break;
+        }
+      }
+      if (targetElId) break;
+    }
+  }
+
+  citePopover.innerHTML = `
+    <div class="cite-pop-head">
+      <span class="cite-type-pill">${escHtml(typeLabel)}</span>
+      <span class="cite-pop-key">${escHtml(label)}</span>
+      ${pin ? `<button class="mini-btn" style="margin-left:auto;" data-action="close-cite-popover">✕</button>` : ''}
+    </div>
+    <div class="cite-pop-title">${escHtml(targetTitle)}</div>
+    ${snippet ? `<div class="cite-pop-abs">${escHtml(snippet)}</div>` : `<div class="cite-pop-authors">${targetElId ? '点击下方按钮跳转至对应位置。' : '未在当前解析块中定位到该 \\label。'}</div>`}
+    <div class="cite-pop-actions">
+      ${targetElId ? `<button class="mini-btn" data-action="jump-ref-target" data-el="${escHtml(targetElId)}">↗ 跳至定义处</button>` : ''}
+      <button class="mini-btn" data-action="copy-cite-cmd" data-raw-cmd="\\ref{${escHtml(label)}}">📋 复制 \\ref</button>
+    </div>
+  `;
+  positionCitePopover(anchorEl);
+}
+
+citePopover.addEventListener('mouseenter', () => {
+  if (citeHideTimer !== null) {
+    window.clearTimeout(citeHideTimer);
+    citeHideTimer = null;
+  }
+});
+citePopover.addEventListener('mouseleave', () => {
+  scheduleHideCitePopover(180);
+});
+
+document.addEventListener('mouseover', (e) => {
+  const target = e.target as HTMLElement | null;
+  if (!target) return;
+  const citePill = target.closest<HTMLElement>('.cite-pill');
+  if (citePill?.dataset.citeKey) {
+    if (citePinned && activeCiteKey === `cite:${citePill.dataset.citeKey}`) return;
+    if (citeHoverTimer !== null) window.clearTimeout(citeHoverTimer);
+    if (citeHideTimer !== null) window.clearTimeout(citeHideTimer);
+    citeHoverTimer = window.setTimeout(() => {
+      if (!citePinned) showCitePopover(citePill, citePill.dataset.citeKey!, false);
+    }, 90);
+    return;
+  }
+  const refPill = target.closest<HTMLElement>('.ref-pill');
+  if (refPill?.dataset.refLabel) {
+    if (citePinned && activeCiteKey === `ref:${refPill.dataset.refLabel}`) return;
+    if (citeHoverTimer !== null) window.clearTimeout(citeHoverTimer);
+    if (citeHideTimer !== null) window.clearTimeout(citeHideTimer);
+    citeHoverTimer = window.setTimeout(() => {
+      if (!citePinned) showRefPopover(refPill, refPill.dataset.refLabel!, false);
+    }, 90);
+  }
+});
+
+document.addEventListener('mouseout', (e) => {
+  const target = e.target as HTMLElement | null;
+  if (!target) return;
+  if (target.closest('.cite-pill') || target.closest('.ref-pill')) {
+    if (citeHoverTimer !== null) {
+      window.clearTimeout(citeHoverTimer);
+      citeHoverTimer = null;
+    }
+    const rel = e.relatedTarget as HTMLElement | null;
+    if (rel?.closest('#citePopover')) return;
+    scheduleHideCitePopover(220);
+  }
+});
 
 function closeCompileMenu(): void {
   state.compileMenuOpen = false;
@@ -834,11 +1073,11 @@ function buildRevisionProposalPrompt(params: {
   if (glossaryBlock) lines.push(glossaryBlock);
   lines.push(
     '',
-    `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}", ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
+    `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}",${note ? ` note_id="${note.id}",` : ''} ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
     ...(isEmptySection && sectionId
       ? [`该章节目前为空，请在 hunk 中设置 operation="insert_in_section" 与 section_id="${sectionId}" 插入新起草段落。`]
       : []),
-    `注意：每个 hunk 必须提供完整的 proposed_tex，并同步提供准确自然的中文译文 proposed_zh；如修改涉及跨段/跨章术语或表述一致性，请一并附带 role="ripple" 的关联 hunk。`,
+    `注意：每个 hunk 必须提供完整的 proposed_tex，并同步提供准确自然的中文译文 proposed_zh（务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式，以便中文侧也能渲染文献引用卡片）；如修改涉及跨段/跨章术语或表述一致性，请一并附带 role="ripple" 的关联 hunk。`,
   );
   return lines.join('\n');
 }
@@ -873,7 +1112,6 @@ async function askAgentForNote(noteId: string, followUpText?: string): Promise<v
 
   note.status = 'pending_agent';
   note.updatedAt = now;
-  state.expandedInlineIds.add(note.id);
   render();
 
   try {
@@ -899,48 +1137,117 @@ async function askAgentForNote(noteId: string, followUpText?: string): Promise<v
   }
 }
 
+function isAutoClearAnsweredEnabled(): boolean {
+  return state.workspaceMode === 'write' ? state.autoClearAnsweredWrite : state.autoClearAnsweredRead;
+}
+
+function getBatchDraftTargets(): NoteRecord[] {
+  return state.notes.filter((n) => {
+    if (n.status !== 'draft') return false;
+    if (state.filterTag !== 'all' && n.tagId !== state.filterTag) return false;
+    return n.comment.trim().length > 0 || n.highlights.length > 0;
+  });
+}
+
+async function clearAnsweredNotesAfterBatchSend(): Promise<number> {
+  if (!state.paper || !isAutoClearAnsweredEnabled()) return 0;
+  const answeredIds = state.notes.filter((n) => n.status === 'answered').map((n) => n.id);
+  if (answeredIds.length === 0) return 0;
+  if (state.appendTargetNoteId && answeredIds.includes(state.appendTargetNoteId)) {
+    state.appendTargetNoteId = null;
+  }
+  const res = await callTool<{ notesRev: number; notes: NoteRecord[]; deletedIds: string[] }>('app_delete_notes', {
+    paper_id: state.paper.paperId,
+    note_ids: answeredIds,
+  });
+  state.notesRev = res.notesRev;
+  state.notes = res.notes || [];
+  return (res.deletedIds || []).length;
+}
+
 async function askAgentReviseFromNote(noteId: string, variants = 1): Promise<void> {
   if (!state.paper) return;
   const note = state.notes.find((n) => n.id === noteId);
   if (!note) return;
-  const blockId = note.highlights[0]?.blockId || (note.targetKind === 'block' || note.targetKind === 'figure' ? note.targetId : undefined);
-  const prompt = buildRevisionProposalPrompt({
-    paper: state.paper,
-    note,
-    blockId,
-    sectionId: note.sectionId || undefined,
-    instruction: note.comment.trim() || '请针对标注位置提出学术改写修改提案',
-    variants,
-  });
-  const ok = await sendToAgent(prompt);
-  if (ok) {
-    showToast(`已请求 Agent 生成 ${variants} 份修改提案，完成后将在对应段落内联显示`);
+  const prevStatus = note.status;
+  const prevLen = note.messages.length;
+  const now = new Date().toISOString();
+
+  if (note.messages.length === 0 && note.comment.trim()) {
+    note.messages.push({
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      source: 'user',
+      content: note.comment.trim(),
+      createdAt: now,
+    });
+  }
+  note.status = 'pending_agent';
+  note.updatedAt = now;
+  render();
+
+  try {
+    const blockId = note.highlights[0]?.blockId || (note.targetKind === 'block' || note.targetKind === 'figure' ? note.targetId : undefined);
+    const prompt = buildRevisionProposalPrompt({
+      paper: state.paper,
+      note,
+      blockId,
+      sectionId: note.sectionId || undefined,
+      instruction: note.comment.trim() || '请针对标注位置提出学术改写修改提案',
+      variants,
+    });
+    const ok = await sendToAgent(prompt);
+    if (!ok) {
+      note.status = prevStatus;
+      note.messages.length = prevLen;
+      render();
+      return;
+    }
+    const res = await callTool<{ notesRev: number; notes: NoteRecord[] }>('app_save_note', {
+      paper_id: state.paper.paperId,
+      note,
+    });
+    state.notesRev = res.notesRev;
+    showToast(`已请求 Agent 生成 ${variants} 份修改提案，接受写回后将自动清除此批注`);
+  } catch (err) {
+    note.status = prevStatus;
+    note.messages.length = prevLen;
+    render();
+    showToast('发送失败: ' + (err instanceof Error ? err.message : String(err)));
   }
 }
 
 async function askAgentBatchUnanswered(): Promise<void> {
   if (!state.paper) return;
-  const targets = state.notes.filter(
-    (n) => n.status !== 'answered' && (n.comment.trim().length > 0 || n.highlights.length > 0),
-  );
+  const targets = getBatchDraftTargets();
   if (targets.length === 0) {
-    showToast('当前没有待回答的笔记或疑问');
+    showToast('当前没有待发送的新批注（等待中与已答记录不会重复发送）');
     return;
   }
 
   const now = new Date().toISOString();
+  const isWrite = state.workspaceMode === 'write' && state.paper.sourceType === 'latex';
   const reqSkillsAttr = getBoundAgentSkillTagAttr(state.paper);
   const skillsBlock = formatBoundAgentSkillsPromptBlock(state.paper);
+  const glossaryBlock = isWrite ? formatGlossaryPromptBlock(state.paper) : '';
   const lines = [
-    `[paper-reader-ask-batch: paper_id=${state.paper.paperId} count=${targets.length}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''}]`,
+    `[paper-reader-ask-batch: paper_id=${state.paper.paperId} count=${targets.length} mode=${isWrite ? 'write' : 'read'}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''}]`,
     `论文：${state.paper.titleEn}`,
     ...(skillsBlock ? [skillsBlock] : []),
-    `以下共有 ${targets.length} 条未回答笔记/疑问，请逐条解答，并调用 reply_to_notes_batch(paper_id="${state.paper.paperId}", replies=[...]) 将每条回答写回对应卡片：`,
+    ...(glossaryBlock ? [glossaryBlock] : []),
+    `以下共有 ${targets.length} 条新批注/疑问，请逐条处理并调用 reply_to_notes_batch(paper_id="${state.paper.paperId}", replies=[...]) 将每条回答写回对应卡片：`,
+    ...(isWrite
+      ? [`提示：如其中有明确要求修改正文的条目（尤其是「待修改」），可直接同时调用 propose_revisions(paper_id="${state.paper.paperId}", note_ids=[...], ...) 提交内联修改提案（每个 hunk 可填对应的 note_id，不要直接覆盖 .tex）。`]
+      : []),
     '',
   ];
 
   targets.forEach((n, idx) => {
-    lines.push(`${idx + 1}. note_id="${n.id}" [${n.sectionLabel || '正文'}]`);
+    const tag = getTagDef(n.tagId);
+    const blockId = n.highlights[0]?.blockId || (n.targetKind === 'block' || n.targetKind === 'figure' ? n.targetId : '');
+    lines.push(
+      `${idx + 1}. note_id="${n.id}" [${tag.label}] [${n.sectionLabel || '正文'}]${n.sectionId ? ` section_id="${n.sectionId}"` : ''}${blockId ? ` block_id="${blockId}"` : ''}`,
+    );
     if (n.highlights.length > 0) {
       lines.push(`   引文：${n.highlights.map((h) => `"${h.quote}"`).join(' ; ')}`);
     }
@@ -962,14 +1269,83 @@ async function askAgentBatchUnanswered(): Promise<void> {
         createdAt: now,
       });
     }
-    const res = await callTool<{ notesRev: number }>('app_save_note', {
-      paper_id: state.paper.paperId,
-      note: n,
-    });
-    state.notesRev = res.notesRev;
   }
+  const saved = await callTool<{ notesRev: number; notes: NoteRecord[] }>('app_save_notes_batch', {
+    paper_id: state.paper.paperId,
+    notes: targets,
+  });
+  state.notesRev = saved.notesRev;
+  state.notes = saved.notes || state.notes;
+  const clearedCount = await clearAnsweredNotesAfterBatchSend();
   render();
-  showToast(`已批量发送 ${targets.length} 条疑问给 Agent`);
+  showToast(
+    `已一次性发送 ${targets.length} 条新疑问给 Agent${clearedCount > 0 ? `（并已自动清除 ${clearedCount} 条上一轮已答记录）` : ''}`,
+  );
+}
+
+async function askAgentBatchRevise(): Promise<void> {
+  if (!state.paper) return;
+  const targets = getBatchDraftTargets();
+  if (targets.length === 0) {
+    showToast('当前没有待修改的新批注（等待中与已答记录不会重复发送）');
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const noteIds = targets.map((n) => n.id);
+  const reqSkillsAttr = getBoundAgentSkillTagAttr(state.paper);
+  const skillsBlock = formatBoundAgentSkillsPromptBlock(state.paper);
+  const glossaryBlock = formatGlossaryPromptBlock(state.paper);
+  const lines = [
+    `[paper-reader-revise-batch: paper_id=${state.paper.paperId} note_ids=${noteIds.join(',')}${reqSkillsAttr ? ` ${reqSkillsAttr}` : ''} variants=1]`,
+    `论文：${state.paper.titleEn} (LaTeX 工程)`,
+    ...(skillsBlock ? [skillsBlock] : []),
+    ...(glossaryBlock ? [glossaryBlock] : []),
+    `请根据以下 ${targets.length} 条新批注，先按需调用 get_paper_context(paper_id="${state.paper.paperId}", include_raw_tex=true, ...) 读取完整原始 LaTeX，再调用 propose_revisions(paper_id="${state.paper.paperId}", note_ids=${JSON.stringify(noteIds)}, ...) 一次性提交结构化内联修改提案（不要直接覆盖 .tex 写盘）：`,
+    `- 每个 hunk 请尽可能填写对应的 note_id，并务必提供完整的 proposed_tex 与同步中文译文 proposed_zh（原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式）。`,
+    `- 若某条批注只是纯疑问且无需改文，请另外调用 reply_to_notes_batch(paper_id="${state.paper.paperId}", replies=[...]) 回复。`,
+    '',
+  ];
+
+  targets.forEach((n, idx) => {
+    const tag = getTagDef(n.tagId);
+    const blockId = n.highlights[0]?.blockId || (n.targetKind === 'block' || n.targetKind === 'figure' ? n.targetId : '');
+    lines.push(
+      `${idx + 1}. note_id="${n.id}" [${tag.label}] [${n.sectionLabel || '正文'}]${n.sectionId ? ` section_id="${n.sectionId}"` : ''}${blockId ? ` block_id="${blockId}"` : ''}`,
+    );
+    if (n.highlights.length > 0) {
+      lines.push(`   引文：${n.highlights.map((h) => `"${h.quote}"`).join(' ; ')}`);
+    }
+    lines.push(`   修改要求：${n.comment.trim() || '请润色并提升学术表达严谨度'}`);
+  });
+
+  const sent = await sendToAgent(lines.join('\n'));
+  if (!sent) return;
+
+  for (const n of targets) {
+    n.status = 'pending_agent';
+    n.updatedAt = now;
+    if (n.messages.length === 0 && n.comment.trim()) {
+      n.messages.push({
+        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        source: 'user',
+        content: n.comment.trim(),
+        createdAt: now,
+      });
+    }
+  }
+  const saved = await callTool<{ notesRev: number; notes: NoteRecord[] }>('app_save_notes_batch', {
+    paper_id: state.paper.paperId,
+    notes: targets,
+  });
+  state.notesRev = saved.notesRev;
+  state.notes = saved.notes || state.notes;
+  const clearedCount = await clearAnsweredNotesAfterBatchSend();
+  render();
+  showToast(
+    `已一次性发送 ${targets.length} 条批注生成修改提案${clearedCount > 0 ? `（并已自动清除 ${clearedCount} 条上一轮已答记录）` : ''}`,
+  );
 }
 
 async function requestTranslation(scope: { sectionId?: string; blockIds?: string[]; label: string }): Promise<void> {
@@ -1023,8 +1399,8 @@ async function requestTranslation(scope: { sectionId?: string; blockIds?: string
   const msg = [
     parts.join(' '),
     engine === 'agent_flash'
-      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
-      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
+      ? `请按 paper-reader 规则优先派发轻量 Flash 子智能体翻译《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 回填中文对照。`
+      : `请帮我翻译论文《${state.paper.titleEn}》中的「${scope.label}」（自动跳过公式块、代码块与 skipTranslation=true 的非正文块；务必原样保留 \\cite{...}、\\ref{...}、\\eqref{...} 与 $...$ 公式），并调用 update_translations(paper_id="${state.paper.paperId}", ...) 将中文翻译写入对应位置。`,
   ].join('\n');
 
   const ok = await sendToAgent(msg);
@@ -1116,7 +1492,6 @@ async function createDirectNote(
   state.drawerOpen = true;
   state.drawerTab = 'notes';
   state.activeNoteId = note.id;
-  state.expandedInlineIds.add(note.id);
   state.filterTag = 'all';
   state.filterStatus = 'all';
   render();
@@ -1126,9 +1501,11 @@ async function createDirectNote(
 
 function focusNoteTextarea(noteId: string): void {
   window.setTimeout(() => {
-    const ta = document.querySelector<HTMLTextAreaElement>(
-      `.notes-drawer .note-card[data-note-id="${CSS.escape(noteId)}"] textarea.note-textarea`,
+    const card = document.querySelector<HTMLElement>(
+      `.notes-drawer .note-card[data-note-id="${CSS.escape(noteId)}"]`,
     );
+    card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const ta = card?.querySelector<HTMLTextAreaElement>('textarea.note-textarea');
     ta?.focus();
   }, 30);
 }
@@ -1242,20 +1619,25 @@ function applyHighlightsToDom(): void {
   for (const note of state.notes) {
     const tag = getTagDef(note.tagId);
     for (const h of note.highlights || []) {
-      const scopeEl = document.querySelector(
-        `[data-hl-block="${CSS.escape(h.blockId)}"][data-hl-lang="${CSS.escape(h.lang)}"]`,
+      const scopeEls = Array.from(
+        document.querySelectorAll(
+          `[data-hl-block="${CSS.escape(h.blockId)}"][data-hl-lang="${CSS.escape(h.lang)}"]`,
+        ),
       );
-      if (!scopeEl) continue;
-      const fullText = scopeEl.textContent || '';
-      let idx = -1;
-      if (h.prefix || h.suffix) {
-        const pattern = `${h.prefix || ''}${h.quote}${h.suffix || ''}`;
-        const pIdx = fullText.indexOf(pattern);
-        if (pIdx !== -1) idx = pIdx + (h.prefix?.length || 0);
-      }
-      if (idx === -1) idx = fullText.indexOf(h.quote);
-      if (idx !== -1) {
-        wrapScopeOffsets(scopeEl, idx, idx + h.quote.length, h.hlId, note.id, tag.color);
+      if (scopeEls.length === 0) continue;
+      for (const scopeEl of scopeEls) {
+        const fullText = scopeEl.textContent || '';
+        let idx = -1;
+        if (h.prefix || h.suffix) {
+          const pattern = `${h.prefix || ''}${h.quote}${h.suffix || ''}`;
+          const pIdx = fullText.indexOf(pattern);
+          if (pIdx !== -1) idx = pIdx + (h.prefix?.length || 0);
+        }
+        if (idx === -1) idx = fullText.indexOf(h.quote);
+        if (idx !== -1) {
+          wrapScopeOffsets(scopeEl, idx, idx + h.quote.length, h.hlId, note.id, tag.color);
+          break;
+        }
       }
     }
   }
@@ -1293,7 +1675,6 @@ async function createNoteFromSelection(tagId: string): Promise<void> {
   state.drawerOpen = true;
   state.drawerTab = 'notes';
   state.activeNoteId = note.id;
-  state.expandedInlineIds.add(note.id);
   state.filterTag = 'all';
   state.filterStatus = 'all';
   render();
@@ -2142,73 +2523,6 @@ function renderThreadMessages(note: NoteRecord): string {
   `;
 }
 
-function renderInlineCardsForTarget(targetKind: NoteRecord['targetKind'], targetId: string): string {
-  if (state.historicalTargetDoc) return '';
-  const matched = state.notes.filter((n) => n.targetKind === targetKind && n.targetId === targetId);
-  if (!matched.length) return '';
-
-  return `
-    <div class="inline-qa-wrap">
-      ${matched
-        .map((n) => {
-          const tag = getTagDef(n.tagId);
-          const expanded = state.expandedInlineIds.has(n.id);
-          const replyCount = n.messages.filter((m) => m.role === 'assistant').length;
-          const lastReply = [...n.messages].reverse().find((m) => m.role === 'assistant');
-          const summaryText = n.comment.trim()
-            ? n.comment.trim()
-            : lastReply
-              ? lastReply.content.slice(0, 80)
-              : n.highlights[0]?.quote || '无文本笔记';
-          const statusLabel =
-            n.status === 'pending_agent'
-              ? '<span class="status-pill st-pending">等待回复</span>'
-              : replyCount > 0
-                ? `<span class="status-pill st-answered">${replyCount} 条回复</span>`
-                : '<span class="status-pill st-draft">未发问</span>';
-
-          return `
-            <div class="inline-qa-card ${expanded ? 'expanded' : ''}" data-inline-note="${escHtml(n.id)}">
-              <div class="inline-qa-bar" data-action="toggle-inline" data-note-id="${escHtml(n.id)}">
-                <div class="inline-qa-bar-left">
-                  <span class="dot dot-${escHtml(tag.color)}"></span>
-                  <strong>${escHtml(tag.label)}</strong>
-                  ${statusLabel}
-                  <span class="inline-qa-summary">${escHtml(summaryText)}</span>
-                </div>
-                <span style="font-size:11.5px;color:var(--text-soft);">${expanded ? '收起 ▲' : '展开 ▼'}</span>
-              </div>
-              <div class="inline-qa-body">
-                ${
-                  n.highlights.length > 0
-                    ? `<div class="note-quotes">${n.highlights
-                        .map(
-                          (h) => `<div class="note-quote" data-action="jump-hl" data-hl-id="${escHtml(h.hlId)}" data-target-id="${escHtml(n.targetId)}">“${escHtml(h.quote)}”</div>`,
-                        )
-                        .join('')}</div>`
-                    : ''
-                }
-                ${n.comment.trim() ? `<div style="margin-bottom:6px;"><strong>我的笔记：</strong>${escHtml(n.comment)}</div>` : ''}
-                ${renderThreadMessages(n)}
-                <div class="followup-row">
-                  <input class="followup-input" type="text" placeholder="${n.messages.length ? '输入追问并发送给 Agent...' : '输入问题直接发给 Agent...'}" data-inline-followup="${escHtml(n.id)}" />
-                  <button class="mini-btn" data-action="send-inline-followup" data-note-id="${escHtml(n.id)}">🤖 ${n.messages.length ? '追问' : '发给 Agent'}</button>
-                  ${
-                    state.paper?.sourceType === 'latex'
-                      ? `<button class="mini-btn" data-action="revise-from-note" data-note-id="${escHtml(n.id)}" data-variants="1">✨ 提修改提案</button>`
-                      : ''
-                  }
-                  <button class="mini-btn" data-action="focus-drawer-note" data-note-id="${escHtml(n.id)}">在右侧编辑</button>
-                </div>
-              </div>
-            </div>
-          `;
-        })
-        .join('')}
-    </div>
-  `;
-}
-
 function renderTexInlineEditor(blk: ContentBlock): string {
   if (state.editingTexBlockId !== blk.id) return '';
   return `
@@ -2256,7 +2570,7 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
           <div class="cap-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="caption">${capEnHtml}</div>
           <div class="cap-zh">${
             blk.captionZh
-              ? `${blk.zhStale ? `<div class="stale-banner"><span>图注英文已修改，译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 重译</button></div>` : ''}${escHtml(blk.captionZh)}`
+              ? `${blk.zhStale ? `<div class="stale-banner"><span>图注英文已修改，译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 重译</button></div>` : ''}${renderAcademicText(blk.captionZh, doc.bibEntries)}`
               : `<div class="untranslated-box"><span>尚未翻译图注</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此图注</button></div>`
           }</div>
         </div>
@@ -2269,8 +2583,7 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
             : ''
         }
         ${!readOnly ? renderTexInlineEditor(blk) : ''}
-        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds) : ''}
-        ${renderInlineCardsForTarget('figure', blk.id)}
+        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.captionZh, bibEntries: doc.bibEntries }) : ''}
       </div>
     `;
   }
@@ -2283,6 +2596,8 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
         : isLatex
           ? renderAcademicText(blk.en, doc.bibEntries)
           : escHtml(blk.en);
+
+  const hasInPlaceReplace = !readOnly && hasPendingReplaceProposal(blk.id, state.proposals);
 
   return `
     <div class="bi-block-wrap" id="blk-${escHtml(blk.id)}">
@@ -2298,16 +2613,40 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
       `
           : ''
       }
+      ${
+        hasInPlaceReplace
+          ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, {
+              oldZh: blk.zh,
+              bibEntries: doc.bibEntries,
+              filter: 'replace',
+            })
+          : (() => {
+              const staleBanner =
+                blk.zhStale && !readOnly
+                  ? `<div class="stale-banner"><span>英文已改动，中文译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 同步译文</button></div>`
+                  : '';
+              if (blk.type !== 'equation' && !blk.meta?.isCode && blk.zh) {
+                const enParts = splitAlignedSubParagraphs(blk.en);
+                const zhParts = splitAlignedSubParagraphs(blk.zh);
+                if (enParts.length > 1 && enParts.length === zhParts.length) {
+                  return enParts
+                    .map(
+                      (ep, idx) => `
+      <div class="bi-row bi-subrow">
+        <div class="bi-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="en">${isLatex ? renderAcademicText(ep, doc.bibEntries) : escHtml(ep)}</div>
+        <div class="bi-zh" data-hl-block="${escHtml(blk.id)}" data-hl-lang="zh">${idx === 0 ? staleBanner : ''}${renderAcademicText(zhParts[idx], doc.bibEntries)}</div>
+      </div>`,
+                    )
+                    .join('');
+                }
+              }
+              return `
       <div class="bi-row">
         <div class="bi-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="en">${enHtml}</div>
         <div class="bi-zh" ${blk.zh ? `data-hl-block="${escHtml(blk.id)}" data-hl-lang="zh"` : ''}>
           ${
             blk.zh
-              ? `${
-                  blk.zhStale && !readOnly
-                    ? `<div class="stale-banner"><span>英文已改动，中文译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 同步译文</button></div>`
-                    : ''
-                }${escHtml(blk.zh)}`
+              ? `${staleBanner}${renderAcademicText(blk.zh, doc.bibEntries)}`
               : !isBlockTranslatable(blk)
                 ? `<div style="font-size:12px;color:var(--text-soft);font-style:italic;">${
                     blk.type === 'equation'
@@ -2317,10 +2656,11 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
                 : `<div class="untranslated-box"><span>暂无中文对照</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译此段</button>` : ''}</div>`
           }
         </div>
-      </div>
+      </div>`;
+            })()
+      }
       ${!readOnly ? renderTexInlineEditor(blk) : ''}
-      ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds) : ''}
-      ${renderInlineCardsForTarget('block', blk.id)}
+      ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.zh, bibEntries: doc.bibEntries, filter: 'insert_after' }) : ''}
     </div>
   `;
 }
@@ -2424,7 +2764,7 @@ function renderReaderTab(): string {
 
       <div class="card">
         <h1 class="paper-title-en">${escHtml(doc.titleEn)}</h1>
-        ${doc.titleZh ? `<div class="paper-title-zh">${escHtml(doc.titleZh)}</div>` : ''}
+        ${doc.titleZh ? `<div class="paper-title-zh">${renderAcademicText(doc.titleZh, doc.bibEntries)}</div>` : ''}
         ${doc.authors ? `<div class="paper-authors">👤 ${escHtml(doc.authors)}</div>` : ''}
         ${
           doc.keywords?.length
@@ -2476,12 +2816,11 @@ function renderReaderTab(): string {
             <div class="bi-zh" ${doc.abstractZh ? 'data-hl-block="abstract" data-hl-lang="zh"' : ''}>
               ${
                 doc.abstractZh
-                  ? escHtml(doc.abstractZh)
+                  ? renderAcademicText(doc.abstractZh, doc.bibEntries)
                   : `<div class="untranslated-box"><span>暂无摘要翻译</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="abstract" data-block-id="abstract">🌐 译摘要</button>` : ''}</div>`
               }
             </div>
           </div>
-          ${renderInlineCardsForTarget('section', 'abstract')}
         </div>
       `
           : ''
@@ -2519,13 +2858,12 @@ function renderReaderTab(): string {
                       : ''
                   }
                 </div>
-                <${headingTag} class="sec-zh">${escHtml(sec.titleZh || sec.titleEn)}</${headingTag}>
+                <${headingTag} class="sec-zh">${renderAcademicText(sec.titleZh || sec.titleEn, doc.bibEntries)}</${headingTag}>
               </div>
-              ${renderInlineCardsForTarget('section', sec.id)}
               ${sec.blocks.map((blk) => renderBlock(blk, sec, doc, readOnly)).join('')}
               ${(() => {
                 const secProps = !readOnly
-                  ? renderInlineProposalsForSection(sec.id, state.proposals, state.expandedProposalIds)
+                  ? renderInlineProposalsForSection(sec.id, state.proposals, state.expandedProposalIds, { bibEntries: doc.bibEntries })
                   : '';
                 if (secProps) return secProps;
                 if (isLatex && sec.blocks.length === 0 && !readOnly) {
@@ -2726,6 +3064,8 @@ function renderNotesDrawer(): string {
   const anyExpandedReply = assistantMsgIds.some((id) => !state.collapsedMsgIds.has(id));
   const isLatex = state.workspaceMode === 'write' && state.paper.sourceType === 'latex';
   const activeDrawerTab: DrawerTab = isLatex ? state.drawerTab : 'notes';
+  const draftTargets = getBatchDraftTargets();
+  const answeredCount = state.notes.filter((n) => n.status === 'answered').length;
 
   return `
     <aside class="notes-drawer" aria-label="${isLatex ? '右侧协作面板' : '右侧笔记与问答面板'}">
@@ -2745,19 +3085,34 @@ function renderNotesDrawer(): string {
         activeDrawerTab === 'notes'
           ? `
         <div class="drawer-head">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
             <strong style="font-size:13px;">${isLatex ? '批注与问答' : `笔记与问答 (${state.notes.length})`}</strong>
-            ${
-              state.canSendMessage
-                ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text-muted);" title="开启后点击发给 Agent 将在后台新对话执行，不占用当前窗口">
-                    <input type="checkbox" id="bgAskToggle" ${state.backgroundAsk ? 'checked' : ''} /> 后台静默问
-                  </label>`
-                : ''
-            }
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:var(--text-muted);" title="发送新一轮批量问题/修改时，自动清除上一轮已回答且未继续追问的记录">
+                <input type="checkbox" id="autoClearAnsweredToggle" ${isAutoClearAnsweredEnabled() ? 'checked' : ''} /> 问新批清已答
+              </label>
+              ${
+                state.canSendMessage
+                  ? `<label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:var(--text-muted);" title="开启后点击发给 Agent 将在后台新对话执行，不占用当前窗口">
+                      <input type="checkbox" id="bgAskToggle" ${state.backgroundAsk ? 'checked' : ''} /> 后台静默问
+                    </label>`
+                  : ''
+              }
+            </div>
           </div>
           <div class="drawer-actions">
             <button class="mini-btn" data-action="add-direct-note" data-kind="general" data-target-id="paper" data-sec-id="" data-label="总体评价">+ 总体笔记</button>
-            <button class="mini-btn" data-action="batch-ask">🤖 批量发未答</button>
+            <button class="mini-btn" style="${draftTargets.length > 0 ? 'border-color:var(--accent);color:var(--accent);font-weight:600;' : 'opacity:0.55;'}" data-action="batch-ask" title="将右侧栏所有未发送的新批注一次性发给 Agent（已发/已答不会重复发送）">🤖 一键一起问 (${draftTargets.length})</button>
+            ${
+              isLatex
+                ? `<button class="mini-btn" style="${draftTargets.length > 0 ? 'border-color:var(--tag-purple-fg);color:var(--tag-purple-fg);font-weight:600;' : 'opacity:0.55;'}" data-action="batch-revise" title="将右侧栏未发送的新批注一次性发给 Agent 生成内联修改提案（接受写回后自动清除对应批注）">✨ 一键批量改 (${draftTargets.length})</button>`
+                : ''
+            }
+            ${
+              answeredCount > 0
+                ? `<button class="mini-btn" data-action="clear-answered-notes" title="清除所有已回答且无需追问的记录">🧹 清空已答 (${answeredCount})</button>`
+                : ''
+            }
             ${
               assistantMsgIds.length > 0
                 ? `<button class="mini-btn" data-action="toggle-all-replies">${anyExpandedReply ? '↕ 折叠回答' : '↕ 展开回答'}</button>`
@@ -2804,7 +3159,7 @@ function renderNotesDrawer(): string {
                         ? '<span class="status-pill st-pending">等待 Agent</span>'
                         : n.status === 'answered'
                           ? '<span class="status-pill st-answered">已回答</span>'
-                          : '';
+                          : '<span class="status-pill st-draft">待发送</span>';
                     return `
                       <div class="note-card ${state.activeNoteId === n.id ? 'active-card' : ''}" data-note-id="${escHtml(n.id)}" style="border-left-color:var(--tag-${escHtml(tag.color)}-fg);">
                         <div class="note-card-top">
@@ -2863,6 +3218,11 @@ function renderNotesDrawer(): string {
                             ? `<div class="followup-row">
                                 <input class="followup-input" type="text" placeholder="继续追问..." data-drawer-followup="${escHtml(n.id)}" />
                                 <button class="mini-btn" data-action="send-drawer-followup" data-note-id="${escHtml(n.id)}">发送</button>
+                                ${
+                                  n.status === 'answered'
+                                    ? `<button class="mini-btn accept" data-action="resolve-clear-note" data-note-id="${escHtml(n.id)}" title="无需后续追问，标记完成并清除">✓ 完成并清除</button>`
+                                    : ''
+                                }
                               </div>`
                             : ''
                         }
@@ -3197,6 +3557,23 @@ document.addEventListener('click', async (e) => {
     closeCompileMenu();
   }
 
+  // Click citation / ref pill -> pin rich floating popover card
+  const clickedCite = target.closest<HTMLElement>('.cite-pill');
+  if (clickedCite?.dataset.citeKey) {
+    e.stopPropagation();
+    showCitePopover(clickedCite, clickedCite.dataset.citeKey, true);
+    return;
+  }
+  const clickedRef = target.closest<HTMLElement>('.ref-pill');
+  if (clickedRef?.dataset.refLabel) {
+    e.stopPropagation();
+    showRefPopover(clickedRef, clickedRef.dataset.refLabel, true);
+    return;
+  }
+  if (!target.closest('#citePopover')) {
+    closeCitePopover();
+  }
+
   // Click highlight mark -> jump to drawer card
   const mark = target.closest<HTMLElement>('mark.hl');
   if (mark) {
@@ -3205,7 +3582,6 @@ document.addEventListener('click', async (e) => {
       state.drawerOpen = true;
       state.drawerTab = 'notes';
       state.activeNoteId = noteId;
-      state.expandedInlineIds.add(noteId);
       state.filterTag = 'all';
       state.filterStatus = 'all';
       render();
@@ -3386,6 +3762,38 @@ document.addEventListener('click', async (e) => {
         state.focusChapterFile = null;
         state.tab = 'library';
         render();
+      }
+      break;
+    }
+    case 'close-cite-popover':
+      closeCitePopover();
+      break;
+    case 'copy-cite-cmd': {
+      const cmd = actEl.dataset.rawCmd || `\\cite{${actEl.dataset.citeKey || ''}}`;
+      await copyText(cmd);
+      showToast(`已复制 ${cmd}`);
+      break;
+    }
+    case 'copy-cite-formatted': {
+      const key = actEl.dataset.citeKey || '';
+      const entry = state.paper?.bibEntries?.[key];
+      if (!entry) break;
+      const formatted = formatPlainCitation(entry);
+      await copyText(formatted);
+      showToast('已复制格式化引文');
+      break;
+    }
+    case 'jump-ref-target': {
+      const elId = actEl.dataset.el;
+      closeCitePopover();
+      if (elId) {
+        const el = document.getElementById(elId);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.classList.remove('hl-flash');
+          void el.offsetWidth;
+          el.classList.add('hl-flash');
+        }
       }
       break;
     }
@@ -3923,6 +4331,9 @@ document.addEventListener('click', async (e) => {
           historyRev: number;
           undoCount: number;
           redoCount: number;
+          notes?: NoteRecord[];
+          notesRev?: number;
+          clearedNoteIds?: string[];
         }>('app_accept_proposal_hunk', {
           paper_id: state.paper.paperId,
           batch_id: actEl.dataset.batchId!,
@@ -3936,7 +4347,17 @@ document.addEventListener('click', async (e) => {
         state.historyRev = res.historyRev;
         state.undoCount = res.undoCount;
         state.redoCount = res.redoCount;
-        showToast('✓ 已接受并写回（译文已同步，Ctrl+Z 可撤销）');
+        if (res.notes && typeof res.notesRev === 'number') {
+          state.notes = res.notes;
+          state.notesRev = res.notesRev;
+          if (state.appendTargetNoteId && res.clearedNoteIds?.includes(state.appendTargetNoteId)) {
+            state.appendTargetNoteId = null;
+          }
+        }
+        const clearedHint = res.clearedNoteIds?.length
+          ? `（已自动清除 ${res.clearedNoteIds.length} 条已完成批注）`
+          : '';
+        showToast(`✓ 已接受并写回（译文已同步，Ctrl+Z 可撤销）${clearedHint}`);
         render();
       } catch (err) {
         showToast('接受失败: ' + (err instanceof Error ? err.message : String(err)));
@@ -3954,6 +4375,9 @@ document.addEventListener('click', async (e) => {
           historyRev: number;
           undoCount: number;
           redoCount: number;
+          notes?: NoteRecord[];
+          notesRev?: number;
+          clearedNoteIds?: string[];
         }>('app_accept_proposal_batch', {
           paper_id: state.paper.paperId,
           batch_id: actEl.dataset.batchId!,
@@ -3965,7 +4389,17 @@ document.addEventListener('click', async (e) => {
         state.historyRev = res.historyRev;
         state.undoCount = res.undoCount;
         state.redoCount = res.redoCount;
-        showToast('✓ 已原子写回该批次全部提案（1 步 Ctrl+Z 可整体撤销）');
+        if (res.notes && typeof res.notesRev === 'number') {
+          state.notes = res.notes;
+          state.notesRev = res.notesRev;
+          if (state.appendTargetNoteId && res.clearedNoteIds?.includes(state.appendTargetNoteId)) {
+            state.appendTargetNoteId = null;
+          }
+        }
+        const clearedHint = res.clearedNoteIds?.length
+          ? `（已自动清除 ${res.clearedNoteIds.length} 条已完成批注）`
+          : '';
+        showToast(`✓ 已原子写回该批次全部提案（1 步 Ctrl+Z 可整体撤销）${clearedHint}`);
         render();
       } catch (err) {
         showToast('批量接受失败: ' + (err instanceof Error ? err.message : String(err)));
@@ -4851,13 +5285,6 @@ document.addEventListener('click', async (e) => {
       await createDirectNote(kind, targetId, secId, label);
       break;
     }
-    case 'toggle-inline': {
-      const noteId = actEl.dataset.noteId!;
-      if (state.expandedInlineIds.has(noteId)) state.expandedInlineIds.delete(noteId);
-      else state.expandedInlineIds.add(noteId);
-      render();
-      break;
-    }
     case 'toggle-msg-collapse': {
       const msgId = actEl.dataset.msgId!;
       if (state.collapsedMsgIds.has(msgId)) state.collapsedMsgIds.delete(msgId);
@@ -4943,14 +5370,6 @@ document.addEventListener('click', async (e) => {
     case 'ask-note':
       await askAgentForNote(actEl.dataset.noteId!);
       break;
-    case 'send-inline-followup': {
-      const noteId = actEl.dataset.noteId!;
-      const inp = document.querySelector<HTMLInputElement>(`input[data-inline-followup="${CSS.escape(noteId)}"]`);
-      const text = inp?.value.trim() || '';
-      if (inp) inp.value = '';
-      await askAgentForNote(noteId, text || undefined);
-      break;
-    }
     case 'send-drawer-followup': {
       const noteId = actEl.dataset.noteId!;
       const inp = document.querySelector<HTMLInputElement>(`input[data-drawer-followup="${CSS.escape(noteId)}"]`);
@@ -4966,6 +5385,40 @@ document.addEventListener('click', async (e) => {
     case 'batch-ask':
       await askAgentBatchUnanswered();
       break;
+    case 'batch-revise':
+      await askAgentBatchRevise();
+      break;
+    case 'clear-answered-notes': {
+      if (!state.paper) break;
+      const answeredIds = state.notes.filter((n) => n.status === 'answered').map((n) => n.id);
+      if (answeredIds.length === 0) break;
+      if (state.appendTargetNoteId && answeredIds.includes(state.appendTargetNoteId)) {
+        state.appendTargetNoteId = null;
+      }
+      const res = await callTool<{ notesRev: number; notes: NoteRecord[]; deletedIds: string[] }>('app_delete_notes', {
+        paper_id: state.paper.paperId,
+        note_ids: answeredIds,
+      });
+      state.notesRev = res.notesRev;
+      state.notes = res.notes || [];
+      render();
+      showToast(`已清除 ${(res.deletedIds || []).length} 条已回答记录`);
+      break;
+    }
+    case 'resolve-clear-note': {
+      const noteId = actEl.dataset.noteId!;
+      if (!state.paper) break;
+      if (state.appendTargetNoteId === noteId) state.appendTargetNoteId = null;
+      const res = await callTool<{ notesRev: number; notes: NoteRecord[] }>('app_delete_note', {
+        paper_id: state.paper.paperId,
+        note_id: noteId,
+      });
+      state.notesRev = res.notesRev;
+      state.notes = res.notes || [];
+      render();
+      showToast('已标记完成并清除该条记录');
+      break;
+    }
     case 'translate-block':
       await requestTranslation({
         sectionId: actEl.dataset.secId,
@@ -5226,6 +5679,12 @@ document.addEventListener('change', async (e) => {
     void callTool('app_save_settings', { settings: { defaultBackgroundAsk: state.backgroundAsk } }).catch(() => {});
     return;
   }
+  if (target.id === 'autoClearAnsweredToggle') {
+    const checked = (target as HTMLInputElement).checked;
+    if (state.workspaceMode === 'write') state.autoClearAnsweredWrite = checked;
+    else state.autoClearAnsweredRead = checked;
+    return;
+  }
   const tagEditLabel = target.getAttribute('data-tag-edit-label');
   const tagEditColor = target.getAttribute('data-tag-edit-color');
   if (tagEditLabel !== null || tagEditColor !== null) {
@@ -5408,6 +5867,7 @@ document.addEventListener('keydown', (e) => {
     selToolbar.classList.remove('show');
     appendPicker.classList.remove('show');
     closeCompileMenu();
+    closeCitePopover();
     closeGenericModal();
     closeSettingsModal();
     closeSynthModal();

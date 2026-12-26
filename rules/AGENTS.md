@@ -14,14 +14,16 @@ When the user sends a message from the **Paper Reader** UI (or asks to import/re
 2. **Batch Unanswered Q&A (`[paper-reader-ask-batch: ...]`):**
    - Call `list_paper_notes(paper_id, status="pending_agent")` (or inspect the `note_id`s listed in the message) and fetch needed section context via `get_paper_context`.
    - Answer each question concisely in chat and **immediately call `reply_to_notes_batch(paper_id, replies)`** with one `reply_markdown` per `note_id`.
+   - In Write Mode (`mode=write`): for notes that clearly request concrete text changes (especially tagged `待修改`), you may also submit inline revision proposals directly via `propose_revisions(paper_id=..., note_ids=[...], ...)` (pass each hunk's `note_id`; never overwrite `.tex` directly on disk).
 
-3. **Inline Revision Proposals (`[paper-reader-revise: ...]` and `[paper-reader-revise-from-review: ...]`):**
-   - Extract `paper_id` and any `block_id`, `section_id`, `chapter_file`, `note_id`, `review_item_id`, `batch_id`, `variants`, `required_skills` from the tag.
+3. **Inline Revision Proposals (`[paper-reader-revise: ...]`, `[paper-reader-revise-batch: ...]`, and `[paper-reader-revise-from-review: ...]`):**
+   - Extract `paper_id` and any `block_id`, `section_id`, `chapter_file`, `note_id`, `note_ids`, `review_item_id`, `batch_id`, `variants`, `required_skills` from the tag.
    - If `required_skills` / bound `SKILL.md` paths are present, read them first per Rule 0 before drafting any edit.
    - Call `get_paper_context` (with `include_raw_tex=true` for LaTeX projects) and `list_review_items` if needed. Strictly respect any bound writing skills and project glossary / style rules included in the prompt.
    - **Never overwrite `.tex` source files directly on disk.** Instead, call `propose_revisions(paper_id=..., ...)` to submit structured inline proposals directly to the UI:
+     - Pass `note_id` or `note_ids` (top-level and per-hunk `note_id` when addressing multiple notes) so Paper Reader links the notes and automatically clears completed notes once the user accepts the proposal.
      - Provide the requested number of candidate `variants` (e.g., 1, 2, or 3 distinct styles/strategies).
-     - Each hunk MUST contain the complete replacement `proposed_tex` AND an accurate synchronized Chinese translation `proposed_zh`.
+     - Each hunk MUST contain the complete replacement `proposed_tex` AND an accurate synchronized Chinese translation `proposed_zh` (keeping exact `\cite{...}`, `\ref{...}`, `\eqref{...}`, and `$...$` commands verbatim so interactive citation/reference pills render on the Chinese side too).
      - If changing a paragraph affects terminology, claims, or notation in other paragraphs/chapters, include additional hunks with `role="ripple"` in the same variant.
      - For `[paper-reader-revise-from-review: ...]`, pass `review_item_id` to `propose_revisions` so the review item's disposition automatically transitions to `proposal_linked`.
    - Briefly summarize your proposed edits and trade-offs in chat so the user can accept, dismiss, or iterate inline.
@@ -30,7 +32,7 @@ When the user sends a message from the **Paper Reader** UI (or asks to import/re
    - Check the `engine=...` attribute in the tag:
      - **`engine=agent_flash` (default lightweight channel)**: Immediately delegate to `invoke_subagent(TypeName="self", Model="flash", Role="Paper Translator", Prompt=...)` instructing the Flash subagent to call `get_paper_context(paper_id=..., section_id=...)` and `update_translations(paper_id=..., ...)` in manageable chunks. Do not block the main heavy model doing bulk translation.
      - **`engine=agent_main` (or no `engine` specified)**: Call `get_paper_context` for the requested `section_id` or `block_ids`, translate faithfully into natural academic Chinese (preserving formulas, citations, and key technical terms), and immediately call `update_translations(...)`.
-   - Always **skip** blocks with `type === "equation"` or `skipTranslation === true` (and any raw LaTeX/XML metadata commands such as `\title`, `\author`, `\ccsdesc`, `\keywords`, `<ccs2012>`, etc.).
+   - Always **skip** blocks with `type === "equation"` or `skipTranslation === true` (and any raw LaTeX/XML metadata commands such as `\title`, `\author`, `\ccsdesc`, `\keywords`, `<ccs2012>`, etc.). Preserve exact `\cite{...}`, `\ref{...}`, `\eqref{...}`, and `$...$` verbatim in translated Chinese so interactive citation/reference pills render on the Chinese side.
 
 5. **One-Click Synthesis Report (`[paper-reader-report: ...]`):**
    - Call `list_paper_notes(paper_id)`, `list_review_items(paper_id)`, and `get_paper_context(paper_id)` as needed.

@@ -73,6 +73,35 @@ export function hashNormalizedText(text: string): string {
   return crypto.createHash('sha1').update(normalized, 'utf8').digest('hex').slice(0, 16);
 }
 
+function tokenizeForOverlap(s: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = (s || '').toLowerCase();
+  const asciiMatches = lower.match(/[a-z0-9]+/g) || [];
+  for (const w of asciiMatches) tokens.add(w);
+  const cjkRuns = lower.match(/[\u4e00-\u9fff]+/g) || [];
+  for (const run of cjkRuns) {
+    if (run.length === 1) {
+      tokens.add(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i++) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+function hasTokenOverlap(a: string, b: string, minOverlap = 0.15): boolean {
+  const toksA = tokenizeForOverlap(a);
+  const toksB = tokenizeForOverlap(b);
+  if (toksA.size < 4 || toksB.size < 4) return true;
+  let inter = 0;
+  for (const t of toksA) {
+    if (toksB.has(t)) inter++;
+  }
+  return inter / Math.min(toksA.size, toksB.size) >= minOverlap;
+}
+
 export function canonicalizePath(p: string): string {
   const resolved = path.resolve(p);
   try {
@@ -409,7 +438,7 @@ export class PaperReaderStore {
 
     const oldBlockById = new Map<
       string,
-      { enHash?: string; zhForEnHash?: string; zhStale?: boolean; zh?: string; captionZh?: string }
+      { enHash?: string; en?: string; zhForEnHash?: string; zhStale?: boolean; zh?: string; captionZh?: string }
     >();
     const oldSecZhById = new Map<string, string>();
     const oldSecZhByTitle = new Map<string, string>();
@@ -421,14 +450,24 @@ export class PaperReaderStore {
           oldSecZhByTitle.set(sec.titleEn.trim().toLowerCase(), sec.titleZh);
         }
         for (const blk of sec.blocks) {
+          const primaryEn = blk.type === 'figure' ? blk.captionEn || blk.en : blk.en;
           oldBlockById.set(blk.id, {
-            enHash: blk.enHash || hashNormalizedText(blk.type === 'figure' ? blk.captionEn || blk.en : blk.en),
+            enHash: blk.enHash || hashNormalizedText(primaryEn),
+            en: primaryEn,
             zhForEnHash: blk.zhForEnHash,
             zhStale: blk.zhStale,
             zh: blk.zh,
             captionZh: blk.captionZh,
           });
         }
+      }
+    }
+
+    const freshEnHashes = new Set<string>();
+    for (const sec of fresh.sections) {
+      for (const blk of sec.blocks) {
+        const textForHash = blk.type === 'figure' ? blk.captionEn || blk.en || '' : blk.en || '';
+        freshEnHashes.add(hashNormalizedText(textForHash));
       }
     }
 
@@ -449,6 +488,13 @@ export class PaperReaderStore {
             return { ...blk, captionZh: fromHash, enHash: newHash, zhForEnHash: newHash, zhStale: false };
           }
           if (prev?.captionZh) {
+            const shiftedElsewhere = Boolean(prev.enHash && prev.enHash !== newHash && freshEnHashes.has(prev.enHash));
+            const unrelated = Boolean(
+              prev.en && textForHash && prev.enHash !== newHash && !hasTokenOverlap(prev.en, textForHash),
+            );
+            if (shiftedElsewhere || unrelated) {
+              return { ...blk, enHash: newHash, zhStale: false };
+            }
             const baseZhHash = prev.zhForEnHash || (prev.zhStale ? undefined : prev.enHash);
             const stale = !baseZhHash || baseZhHash !== newHash;
             return {
@@ -469,6 +515,13 @@ export class PaperReaderStore {
           return { ...blk, zh: fromHash, enHash: newHash, zhForEnHash: newHash, zhStale: false };
         }
         if (prev?.zh) {
+          const shiftedElsewhere = Boolean(prev.enHash && prev.enHash !== newHash && freshEnHashes.has(prev.enHash));
+          const unrelated = Boolean(
+            prev.en && textForHash && prev.enHash !== newHash && !hasTokenOverlap(prev.en, textForHash),
+          );
+          if (shiftedElsewhere || unrelated) {
+            return { ...blk, enHash: newHash, zhStale: false };
+          }
           const baseZhHash = prev.zhForEnHash || (prev.zhStale ? undefined : prev.enHash);
           const stale = !baseZhHash || baseZhHash !== newHash;
           return {
@@ -483,6 +536,11 @@ export class PaperReaderStore {
       });
       return { ...sec, titleZh, blocks };
     });
+
+    const { zhCacheDirty } = this.healSectionsZhAlignment(mergedSections, zhByHash);
+    if (zhCacheDirty) {
+      atomicWriteJson(this.getZhByHashJsonPath(paperId), zhByHash);
+    }
 
     return this.upsertPaper({
       ...fresh,
@@ -506,6 +564,98 @@ export class PaperReaderStore {
           }
         : existing?.latex,
     });
+  }
+
+  private healSectionsZhAlignment(
+    sections: PaperDocument['sections'],
+    zhByHash: Record<string, string>,
+  ): { changed: boolean; zhCacheDirty: boolean } {
+    let changed = false;
+    let zhCacheDirty = false;
+    for (const sec of sections) {
+      // Pass A: remove stale duplicated ghost ZH whose exact text already lives on a non-stale block in the same section
+      const nonStaleZhSet = new Set(
+        sec.blocks
+          .filter((b) => b.type !== 'figure' && b.zh && !b.zhStale)
+          .map((b) => b.zh!.trim()),
+      );
+      for (const b of sec.blocks) {
+        if (b.type !== 'figure' && b.zhStale && b.zh && nonStaleZhSet.has(b.zh.trim())) {
+          b.zh = undefined;
+          b.zhStale = false;
+          b.zhForEnHash = undefined;
+          changed = true;
+        }
+      }
+
+      // Pass B: split a crammed multi-paragraph blk.zh across consecutive paragraph blocks
+      // Eligible following blocks: empty ZH, stale/shifted ZH, or already matching non-stale ZH (we trim b.zh while preserving nb.zh)
+      for (let i = 0; i < sec.blocks.length; i++) {
+        const b = sec.blocks[i];
+        if (b.type !== 'paragraph' || !b.zh || (b.en || '').includes('\n\n')) continue;
+        const zhParts = b.zh
+          .trim()
+          .split(/\r?\n[ \t]*\r?\n/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (zhParts.length <= 1) continue;
+        if (i + zhParts.length > sec.blocks.length) continue;
+        let canSplit = true;
+        for (let k = 1; k < zhParts.length; k++) {
+          const nb = sec.blocks[i + k];
+          if (nb.type !== 'paragraph') {
+            canSplit = false;
+            break;
+          }
+          const nbZh = (nb.zh || '').trim();
+          const eligible = !nbZh || Boolean(nb.zhStale) || hasTokenOverlap(nbZh, zhParts[k], 0.45);
+          if (!eligible) {
+            canSplit = false;
+            break;
+          }
+        }
+        if (canSplit) {
+          b.zh = zhParts[0];
+          b.zhForEnHash = b.enHash;
+          b.zhStale = false;
+          if (b.enHash) {
+            zhByHash[b.enHash] = zhParts[0];
+            zhCacheDirty = true;
+          }
+          for (let k = 1; k < zhParts.length; k++) {
+            const nb = sec.blocks[i + k];
+            if (!(nb.zh || '').trim() || nb.zhStale) {
+              nb.zh = zhParts[k];
+              nb.zhForEnHash = nb.enHash;
+              nb.zhStale = false;
+              if (nb.enHash) {
+                zhByHash[nb.enHash] = zhParts[k];
+                zhCacheDirty = true;
+              }
+            }
+          }
+          changed = true;
+          i += zhParts.length - 1;
+        }
+      }
+    }
+    return { changed, zhCacheDirty };
+  }
+
+  healPaperZhAlignment(paperId: string): PaperDocument | null {
+    const doc = this.getPaper(paperId);
+    if (!doc) return null;
+    const zhByHash = this.getZhByHash(paperId);
+    const { changed, zhCacheDirty } = this.healSectionsZhAlignment(doc.sections, zhByHash);
+    if (zhCacheDirty) {
+      atomicWriteJson(this.getZhByHashJsonPath(paperId), zhByHash);
+    }
+    if (changed) {
+      doc.paperRev = (doc.paperRev || 1) + 1;
+      doc.updatedAt = new Date().toISOString();
+      atomicWriteJson(this.getPaperJsonPath(paperId), doc);
+    }
+    return doc;
   }
 
   updatePaperMetadata(
@@ -771,10 +921,45 @@ export class PaperReaderStore {
     return this.writeNotesFile(paperId, file);
   }
 
+  saveNotesBatch(paperId: string, notes: NoteRecord[]): PaperNotesFile {
+    const doc = this.getPaper(paperId);
+    if (!doc) throw new Error(`Paper not found: ${paperId}`);
+    const file = this.getNotesFile(paperId);
+    const now = new Date().toISOString();
+    for (const note of notes) {
+      const normalized: NoteRecord = {
+        ...note,
+        highlights: Array.isArray(note.highlights) ? note.highlights : [],
+        messages: Array.isArray(note.messages) ? note.messages : [],
+        status: note.status || 'draft',
+        createdAt: note.createdAt || now,
+        updatedAt: now,
+      };
+      const idx = file.notes.findIndex((n) => n.id === normalized.id);
+      if (idx >= 0) {
+        file.notes[idx] = normalized;
+      } else {
+        file.notes.unshift(normalized);
+      }
+    }
+    return this.writeNotesFile(paperId, file);
+  }
+
   deleteNote(paperId: string, noteId: string): PaperNotesFile {
     const file = this.getNotesFile(paperId);
     file.notes = file.notes.filter((n) => n.id !== noteId);
     return this.writeNotesFile(paperId, file);
+  }
+
+  deleteNotes(paperId: string, noteIds: string[]): { file: PaperNotesFile; deletedIds: string[] } {
+    const targetSet = new Set(noteIds.filter(Boolean));
+    const file = this.getNotesFile(paperId);
+    const deletedIds = file.notes.filter((n) => targetSet.has(n.id)).map((n) => n.id);
+    if (deletedIds.length === 0) {
+      return { file, deletedIds: [] };
+    }
+    file.notes = file.notes.filter((n) => !targetSet.has(n.id));
+    return { file: this.writeNotesFile(paperId, file), deletedIds };
   }
 
   deleteHighlight(paperId: string, noteId: string, hlId: string): PaperNotesFile {

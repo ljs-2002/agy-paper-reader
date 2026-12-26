@@ -649,6 +649,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
         title: z.string().describe('Short summary of this revision batch'),
         source: z.enum(['agent', 'llm']).optional().default('agent'),
         note_id: z.string().optional().describe('Optional note ID that triggered this revision'),
+        note_ids: z.array(z.string()).optional().describe('Optional list of note IDs addressed by this revision batch'),
         review_item_id: z.string().optional().describe('Optional review item ID linked to this revision'),
         scope_label: z.string().optional().describe('Optional scope label (e.g. Section 3 or Full Paper)'),
         reply_markdown: z
@@ -668,6 +669,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
                     operation: z.enum(['replace', 'insert_after', 'insert_in_section']).optional().default('replace'),
                     block_id: z.string().optional().describe('Target ContentBlock ID (required for replace and insert_after)'),
                     section_id: z.string().optional().describe('Target Section ID (required when operation is insert_in_section)'),
+                    note_id: z.string().optional().describe('Optional note ID specifically addressed by this hunk'),
                     role: z.enum(['primary', 'ripple']).optional().default('primary'),
                     reason: z.string().optional().describe('Why this block is changed (especially for ripple edits)'),
                     original_tex: z.string().optional().describe('Optional original raw LaTeX (auto-filled from current block if omitted)'),
@@ -675,7 +677,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
                     proposed_zh: z
                       .string()
                       .optional()
-                      .describe('Synchronized Chinese translation for the revised or inserted paragraph(s)'),
+                      .describe('Synchronized Chinese translation for the revised or inserted paragraph(s). ALWAYS preserve exact LaTeX \\cite{...}, \\ref{...}, \\eqref{...}, and $...$ math verbatim so interactive citation pills render on the Chinese side.'),
                   }),
                 )
                 .min(1),
@@ -684,7 +686,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           .min(1),
       },
     },
-    async ({ paper_id, title, source, note_id, review_item_id, scope_label, reply_markdown, variants }) => {
+    async ({ paper_id, title, source, note_id, note_ids, review_item_id, scope_label, reply_markdown, variants }) => {
       const paper = store.getPaper(paper_id);
       if (!paper) {
         return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
@@ -693,12 +695,18 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       const now = new Date().toISOString();
       const batchId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const missingBlockIds: string[] = [];
+      const linkedNoteIdSet = new Set<string>();
+      if (note_id) linkedNoteIdSet.add(note_id);
+      for (const nid of note_ids || []) {
+        if (nid) linkedNoteIdSet.add(nid);
+      }
 
       const normalizedVariants: ProposalVariant[] = variants.map((v, vIdx) => {
         const varId = v.id || `var_${vIdx + 1}`;
         const hunks: ProposalHunk[] = v.hunks.map((h, hIdx) => {
           const op: ProposalOperation = h.operation || 'replace';
           const hunkId = h.id || `hunk_${vIdx + 1}_${hIdx + 1}_${Math.random().toString(36).slice(2, 5)}`;
+          if (h.note_id) linkedNoteIdSet.add(h.note_id);
           if (op === 'insert_in_section') {
             const sec = paper.sections.find((s) => s.id === h.section_id);
             if (!sec) missingBlockIds.push(`section:${h.section_id || '(missing)'}`);
@@ -707,6 +715,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
               operation: 'insert_in_section',
               blockId: h.block_id || (sec ? `section:${sec.id}` : 'section:unknown'),
               sectionId: sec?.id || h.section_id,
+              noteId: h.note_id,
               fileRelPath: sec?.sourceFile || paper.latex?.mainTexRelPath,
               role: h.role || 'primary',
               reason: h.reason,
@@ -726,6 +735,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
               operation: 'insert_after',
               blockId: h.block_id || '',
               sectionId: loc?.section.id || h.section_id,
+              noteId: h.note_id,
               fileRelPath: loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile,
               role: h.role || 'primary',
               reason: h.reason,
@@ -747,6 +757,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
             operation: 'replace',
             blockId: h.block_id || '',
             sectionId: loc?.section.id,
+            noteId: h.note_id,
             fileRelPath: loc?.block.sourceSpan?.fileRelPath || loc?.section.sourceFile,
             role: h.role || 'primary',
             reason: h.reason,
@@ -766,11 +777,13 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
         };
       });
 
+      const allLinkedNoteIds = [...linkedNoteIdSet];
       const batch: ProposalBatch = {
         id: batchId,
         title: title.trim() || '修改提案',
         source,
-        noteId: note_id,
+        noteId: note_id || allLinkedNoteIds[0],
+        noteIds: allLinkedNoteIds.length > 0 ? allLinkedNoteIds : undefined,
         reviewItemId: review_item_id,
         scopeLabel: scope_label,
         activeVariantId: normalizedVariants[0].id,
@@ -782,11 +795,17 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
 
       const saved = store.saveProposalBatch(paper_id, batch);
 
-      if (note_id && reply_markdown && reply_markdown.trim()) {
+      if (allLinkedNoteIds.length > 0) {
         try {
-          store.appendAgentReply(paper_id, note_id, reply_markdown.trim());
+          const replyText =
+            reply_markdown?.trim() ||
+            `已生成内联修改提案「${batch.title}」，请在正文预览并接受写回或继续迭代。`;
+          store.appendAgentRepliesBatch(
+            paper_id,
+            allLinkedNoteIds.map((nid) => ({ noteId: nid, replyMarkdown: replyText })),
+          );
         } catch {
-          // ignore missing note
+          // ignore missing notes
         }
       }
       if (review_item_id) {
@@ -1109,7 +1128,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     {
       title: 'Update Paper Translations',
       description:
-        'Progressively populate Chinese translations for title, abstract, section titles, paragraph blocks, or figure captions.',
+        'Progressively populate Chinese translations for title, abstract, section titles, paragraph blocks, or figure captions. ALWAYS preserve exact LaTeX \\cite{...}, \\ref{...}, \\eqref{...}, and $...$ math verbatim in Chinese text so interactive citation/reference pills render identically on the Chinese side.',
       inputSchema: {
         paper_id: z.string(),
         title_zh: z.string().optional(),
@@ -1203,7 +1222,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       _meta: APP_ONLY,
     },
     async ({ paper_id }) => {
-      const paper = store.getPaper(paper_id);
+      const paper = store.healPaperZhAlignment(paper_id);
       if (!paper) {
         return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
       }
@@ -1532,6 +1551,35 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     },
   );
 
+  function clearCompletedNotesForAcceptedProposal(
+    paperId: string,
+    batchBefore: ProposalBatch,
+    nextPropsFile: { batches: ProposalBatch[] },
+    variantId: string,
+    acceptedHunkIds: string[],
+  ): { notes?: NoteRecord[]; notesRev?: number; clearedNoteIds: string[] } {
+    const toDelete = new Set<string>();
+    const acceptedSet = new Set(acceptedHunkIds);
+    const variantBefore = batchBefore.variants.find((v) => v.id === variantId);
+    for (const h of variantBefore?.hunks || []) {
+      if (acceptedSet.has(h.id) && h.noteId) {
+        toDelete.add(h.noteId);
+      }
+    }
+    const batchAfter = nextPropsFile.batches.find((b) => b.id === batchBefore.id);
+    if (batchAfter?.status === 'resolved') {
+      if (batchBefore.noteId) toDelete.add(batchBefore.noteId);
+      for (const nid of batchBefore.noteIds || []) {
+        if (nid) toDelete.add(nid);
+      }
+    }
+    if (toDelete.size === 0) return { clearedNoteIds: [] };
+    const { file, deletedIds } = store.deleteNotes(paperId, [...toDelete]);
+    return deletedIds.length > 0
+      ? { notes: file.notes, notesRev: file.notesRev, clearedNoteIds: deletedIds }
+      : { clearedNoteIds: [] };
+  }
+
   server.registerTool(
     'app_accept_proposal_hunk',
     {
@@ -1593,6 +1641,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       }
 
       const nextProps = store.updateProposalHunkStatus(paper_id, batch_id, variant_id, hunk_id, 'accepted');
+      const cleared = clearCompletedNotesForAcceptedProposal(paper_id, batch, nextProps, variant_id, [hunk.id]);
       const hist = store.getEditHistory(paper_id);
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -1604,6 +1653,9 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           historyRev: hist.historyRev,
           undoCount: hist.undoStack.length,
           redoCount: hist.redoStack.length,
+          ...(cleared.clearedNoteIds.length > 0
+            ? { notes: cleared.notes, notesRev: cleared.notesRev, clearedNoteIds: cleared.clearedNoteIds }
+            : {}),
         },
       };
     },
@@ -1683,6 +1735,13 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       for (const h of pending) {
         nextProps = store.updateProposalHunkStatus(paper_id, batch_id, variant.id, h.id, 'accepted');
       }
+      const cleared = clearCompletedNotesForAcceptedProposal(
+        paper_id,
+        batch,
+        nextProps,
+        variant.id,
+        pending.map((h) => h.id),
+      );
       const hist = store.getEditHistory(paper_id);
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -1694,6 +1753,9 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           historyRev: hist.historyRev,
           undoCount: hist.undoStack.length,
           redoCount: hist.redoStack.length,
+          ...(cleared.clearedNoteIds.length > 0
+            ? { notes: cleared.notes, notesRev: cleared.notesRev, clearedNoteIds: cleared.clearedNoteIds }
+            : {}),
         },
       };
     },
@@ -2491,6 +2553,40 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { notesRev: file.notesRev, notes: file.notes },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_save_notes_batch',
+    {
+      title: 'App Save Multiple Notes',
+      description: 'Atomically upsert multiple notes on disk.',
+      inputSchema: { paper_id: z.string(), notes: z.array(NoteInputSchema) },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, notes }) => {
+      const file = store.saveNotesBatch(paper_id, notes as NoteRecord[]);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { notesRev: file.notesRev, notes: file.notes },
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_delete_notes',
+    {
+      title: 'App Delete Multiple Notes',
+      description: 'Delete multiple notes by IDs atomically.',
+      inputSchema: { paper_id: z.string(), note_ids: z.array(z.string()) },
+      _meta: APP_ONLY,
+    },
+    async ({ paper_id, note_ids }) => {
+      const { file, deletedIds } = store.deleteNotes(paper_id, note_ids);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { notesRev: file.notesRev, notes: file.notes, deletedIds },
       };
     },
   );

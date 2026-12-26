@@ -307,6 +307,7 @@ export function cleanLatexToReadable(raw: string): string {
 
   // Typographic replacements
   text = text.replace(/~/g, ' ');
+  text = text.replace(/\\ /g, ' ');
   text = text.replace(/\\,/g, ' ');
   text = text.replace(/\\;/g, ' ');
   text = text.replace(/\\quad\b|\\qquad\b/g, ' ');
@@ -370,6 +371,16 @@ export function parseBibTeX(bibRaw: string): Record<string, BibEntry> {
       return numMatch ? numMatch[0] : undefined;
     };
 
+    const rawDoi = getField('doi');
+    const rawUrl = getField('url');
+    const rawEprint = getField('eprint');
+    const archivePrefix = (getField('archiveprefix') || '').toLowerCase();
+    const derivedUrl =
+      rawUrl ||
+      (rawEprint && (archivePrefix === 'arxiv' || /^\d{4}\.\d{4,5}(?:v\d+)?$/.test(rawEprint))
+        ? `https://arxiv.org/abs/${rawEprint}`
+        : undefined);
+    const rawAbs = getField('abstract');
     entries[key] = {
       key,
       type,
@@ -377,6 +388,10 @@ export function parseBibTeX(bibRaw: string): Record<string, BibEntry> {
       author: getField('author'),
       year: getField('year'),
       venue: getField('booktitle') || getField('journal') || getField('publisher'),
+      ...(rawDoi ? { doi: rawDoi } : {}),
+      ...(derivedUrl ? { url: derivedUrl } : {}),
+      ...(getField('pages') ? { pages: getField('pages') } : {}),
+      ...(rawAbs ? { abstract: rawAbs.slice(0, 600) } : {}),
     };
   }
   return entries;

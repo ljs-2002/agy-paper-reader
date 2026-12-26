@@ -164,6 +164,10 @@ export interface BibEntry {
   author?: string;
   year?: string;
   venue?: string;
+  doi?: string;
+  url?: string;
+  pages?: string;
+  abstract?: string;
 }
 
 export interface LatexCompileConfig {
@@ -337,6 +341,7 @@ export interface ProposalHunk {
   operation?: ProposalOperation;
   blockId: string;
   sectionId?: string;
+  noteId?: string;
   fileRelPath?: string;
   role: 'primary' | 'ripple';
   reason?: string;
@@ -360,6 +365,7 @@ export interface ProposalBatch {
   title: string;
   source: 'agent' | 'llm';
   noteId?: string;
+  noteIds?: string[];
   reviewItemId?: string;
   scopeLabel?: string;
   activeVariantId: string;

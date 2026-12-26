@@ -249,6 +249,103 @@
   }
   .dropdown-item:hover { background: var(--surface-subtle); }
   .dropdown-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  /* Rich Floating Citation & Cross-Ref Popover Card */
+  .cite-pill, .ref-pill { cursor: pointer; }
+  .cite-popover {
+    position: fixed;
+    width: min(410px, 92vw);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--accent);
+    border-radius: 11px;
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22);
+    padding: 12px 14px;
+    z-index: 520;
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+  .cite-popover.open { display: flex; }
+  .cite-popover.is-missing { border-top-color: var(--tag-red-fg); }
+  .cite-popover.is-ref { border-top-color: #14b8a6; }
+  .cite-pop-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .cite-type-pill {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .cite-popover.is-missing .cite-type-pill { background: var(--tag-red-bg); color: var(--tag-red-fg); }
+  .cite-popover.is-ref .cite-type-pill { background: rgba(20, 184, 166, 0.14); color: #0f766e; }
+  .cite-year-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .cite-pop-key {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--text-soft);
+    background: var(--surface-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
+    max-width: 195px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cite-pop-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1.38;
+  }
+  .cite-pop-authors {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+  .cite-pop-venue {
+    font-size: 11.5px;
+    color: var(--text-soft);
+    font-style: italic;
+  }
+  .cite-pop-abs {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    background: var(--surface-subtle);
+    border-radius: 6px;
+    padding: 6px 8px;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .cite-pop-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-soft);
+  }
   .dropdown-item-col { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; gap: 1px; }
   .dropdown-item-sub {
     font-size: 10.5px;
@@ -573,6 +670,7 @@
     grid-template-columns: 1fr 1fr;
     gap: 20px;
   }
+  .bi-subrow + .bi-subrow { margin-top: 8px; }
   .bi-en { text-align: justify; word-break: break-word; }
   .bi-zh { padding-left: 14px; border-left: 3px solid rgba(37, 99, 235, 0.28); word-break: break-word; }
   .stale-banner {
@@ -737,7 +835,26 @@
     overflow: hidden;
     font-size: 13px;
   }
+  .proposal-card.in-place { margin-top: 2px; }
   .proposal-card.ripple { border-color: rgba(168, 85, 247, 0.5); }
+  .proposal-bi-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .proposal-bi-row {
+    padding: 4px 0;
+    border-bottom: 1px dashed var(--border-soft);
+  }
+  .proposal-bi-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .proposal-ins-block {
+    background: var(--diff-ins-bg);
+    border-left: 3px solid var(--diff-ins-fg);
+    border-radius: 5px;
+    padding: 6px 9px;
+    line-height: 1.65;
+  }
   .proposal-head {
     background: var(--accent-soft);
     padding: 6px 10px;
@@ -1294,6 +1411,9 @@
 
   <!-- Compile Recipe Dropdown -->
   <div class="dropdown-menu" id="compileMenu"></div>
+
+  <!-- Rich Citation & Cross-Reference Popover Card -->
+  <div class="cite-popover" id="citePopover" role="dialog" aria-label="文献引用详情"></div>
 
   <!-- Append Target Note Popover -->
   <div class="popover" id="appendPicker">

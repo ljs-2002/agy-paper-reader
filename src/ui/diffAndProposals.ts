@@ -15,7 +15,7 @@ import {
   VersionRef,
   ViewMode,
 } from '../shared/types.js';
-import { renderAcademicText, renderDiffTokensHtml } from './latexRender.js';
+import { renderAcademicText, renderDiffTokensHtml, splitAlignedSubParagraphs } from './latexRender.js';
 import { escHtml } from './markdown.js';
 
 export function parseDeadlineInputToUtcIso(rawInput: string, inputMode: 'aoe' | 'beijing'): string | null {
@@ -346,23 +346,134 @@ export function renderProposalStickyBar(batches: ProposalBatch[]): string {
   `;
 }
 
+function splitProposalParas(text: string): string[] {
+  return splitAlignedSubParagraphs(text);
+}
+
+function normProposalCompare(s: string): string {
+  return (s || '').replace(/\s+/g, ' ').trim();
+}
+
+export function hasPendingReplaceProposal(blockId: string, batches: ProposalBatch[]): boolean {
+  for (const b of batches) {
+    if (b.status === 'dismissed') continue;
+    const v = b.variants.find((x) => x.id === b.activeVariantId) || b.variants[0];
+    if (!v) continue;
+    for (const h of v.hunks) {
+      if (
+        h.status === 'pending' &&
+        h.blockId === blockId &&
+        h.operation !== 'insert_in_section' &&
+        h.operation !== 'insert_after'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function renderProposalCardHtml(
   batch: ProposalBatch,
   variantId: string,
   hunk: ProposalHunk,
   expandedProposalIds: Set<string>,
+  opts?: { oldZh?: string; bibEntries?: Record<string, BibEntry>; inPlace?: boolean },
 ): string {
   const isInsert = hunk.operation === 'insert_in_section' || hunk.operation === 'insert_after';
-  const origDisplay = isInsert ? '' : hunk.originalEn || hunk.originalTex;
-  const propDisplay = hunk.proposedEn || hunk.proposedTex;
-  const tokens = diffTextTokens(origDisplay, propDisplay);
+  const origEn = hunk.originalEn || hunk.originalTex || '';
+  const propEn = hunk.proposedEn || hunk.proposedTex || '';
+  const oldZh = (opts?.oldZh || '').trim();
+  const propZh = (hunk.proposedZh || '').trim();
+  const bibEntries = opts?.bibEntries;
   const isRipple = hunk.role === 'ripple';
   const showRaw = expandedProposalIds.has(`raw:${hunk.id}`);
   const badgeText = isInsert ? '➕ 新增段落提案' : isRipple ? '🔗 关联修改提案' : '✨ AI 修改提案';
   const acceptLabel = isInsert ? '✓ 接受插入' : '✓ 接受写回';
 
+  let diffBodyHtml = '';
+  if (showRaw) {
+    const rawEnHtml = renderDiffTokensHtml(diffTextTokens(isInsert ? '' : hunk.originalTex, hunk.proposedTex), 'inline', {
+      raw: true,
+    });
+    const rawZhHtml =
+      oldZh && propZh && !isInsert
+        ? renderDiffTokensHtml(diffTextTokens(oldZh, propZh), 'inline', { raw: true })
+        : propZh
+          ? `<div class="proposal-ins-block">${escHtml(propZh).replace(/\n/g, '<br/>')}</div>`
+          : `<span style="font-size:12px;color:var(--text-soft);">（未提供同步中文译文）</span>`;
+    diffBodyHtml = `
+      <div class="proposal-bi-rows">
+        <div class="bi-row proposal-bi-row">
+          <div class="bi-en" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;">${rawEnHtml}</div>
+          <div class="bi-zh" style="font-size:12.5px;line-height:1.65;">${rawZhHtml}</div>
+        </div>
+      </div>
+    `;
+  } else {
+    const enParas = splitProposalParas(propEn);
+    const zhParas = splitProposalParas(propZh);
+    if (enParas.length > 1) {
+      const rowCount = Math.max(enParas.length, zhParas.length);
+      const rows: string[] = [];
+      for (let i = 0; i < rowCount; i++) {
+        const ep = enParas[i] || '';
+        const zp = zhParas[i] || '';
+        const isUnchangedExisting = !isInsert && origEn && ep && normProposalCompare(ep) === normProposalCompare(origEn);
+        const enCell = isUnchangedExisting
+          ? renderAcademicText(ep, bibEntries)
+          : ep
+            ? `<div class="proposal-ins-block">${renderAcademicText(ep, bibEntries)}</div>`
+            : '';
+        const zhCell = isUnchangedExisting
+          ? renderAcademicText(zp || oldZh || '', bibEntries)
+          : zp
+            ? `<div class="proposal-ins-block">${renderAcademicText(zp, bibEntries)}</div>`
+            : `<span style="font-size:12px;color:var(--text-soft);">（此段暂无对应中文）</span>`;
+        rows.push(`
+          <div class="bi-row proposal-bi-row">
+            <div class="bi-en">${enCell}</div>
+            <div class="bi-zh">${zhCell}</div>
+          </div>
+        `);
+      }
+      diffBodyHtml = `<div class="proposal-bi-rows">${rows.join('')}</div>`;
+    } else if (isInsert) {
+      diffBodyHtml = `
+        <div class="proposal-bi-rows">
+          <div class="bi-row proposal-bi-row">
+            <div class="bi-en"><div class="proposal-ins-block">${renderAcademicText(propEn, bibEntries)}</div></div>
+            <div class="bi-zh">${
+              propZh
+                ? `<div class="proposal-ins-block">${renderAcademicText(propZh, bibEntries)}</div>`
+                : `<span style="font-size:12px;color:var(--text-soft);">（未提供同步中文译文）</span>`
+            }</div>
+          </div>
+        </div>
+      `;
+    } else {
+      const enHtml = renderDiffTokensHtml(diffTextTokens(origEn, propEn), 'inline', { bibEntries });
+      const zhHtml =
+        oldZh && propZh
+          ? renderDiffTokensHtml(diffTextTokens(oldZh, propZh), 'inline', { bibEntries })
+          : propZh
+            ? `<div class="proposal-ins-block">${renderAcademicText(propZh, bibEntries)}</div>`
+            : oldZh
+              ? `${renderAcademicText(oldZh, bibEntries)}<div style="font-size:11.5px;color:var(--text-soft);margin-top:4px;">（本次提案未附带新中文译文）</div>`
+              : `<span style="font-size:12px;color:var(--text-soft);">（暂无中文对照）</span>`;
+      diffBodyHtml = `
+        <div class="proposal-bi-rows">
+          <div class="bi-row proposal-bi-row">
+            <div class="bi-en">${enHtml}</div>
+            <div class="bi-zh">${zhHtml}</div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
   return `
-        <div class="proposal-card ${isRipple ? 'ripple' : ''}" data-proposal-hunk="${escHtml(hunk.id)}" data-batch-id="${escHtml(batch.id)}">
+        <div class="proposal-card ${isRipple ? 'ripple' : ''}${opts?.inPlace ? ' in-place' : ''}" data-proposal-hunk="${escHtml(hunk.id)}" data-batch-id="${escHtml(batch.id)}">
           <div class="proposal-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <strong>${badgeText}</strong>
@@ -396,16 +507,7 @@ function renderProposalCardHtml(
           }
 
           <div class="proposal-body">
-            ${
-              showRaw
-                ? `<div class="proposal-diff-box" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">${renderDiffTokensHtml(diffTextTokens(isInsert ? '' : hunk.originalTex, hunk.proposedTex), 'inline')}</div>`
-                : `<div class="proposal-diff-box">${renderDiffTokensHtml(tokens, 'inline')}</div>`
-            }
-            ${
-              hunk.proposedZh
-                ? `<div class="proposal-zh-preview"><strong>同步中文译文：</strong>${escHtml(hunk.proposedZh)}</div>`
-                : ''
-            }
+            ${diffBodyHtml}
             <div class="followup-row">
               <input class="followup-input" type="text" placeholder="不满意？可保留当前提案，输入修改意见继续让 Agent 调整..." data-proposal-iterate="${escHtml(hunk.id)}" />
               <button class="mini-btn" data-action="iterate-proposal" data-batch-id="${escHtml(batch.id)}" data-hunk-id="${escHtml(hunk.id)}" data-variants="1">🤖 继续修改</button>
@@ -420,7 +522,9 @@ export function renderInlineProposalsForBlock(
   blockId: string,
   batches: ProposalBatch[],
   expandedProposalIds: Set<string>,
+  opts?: { oldZh?: string; bibEntries?: Record<string, BibEntry>; filter?: 'replace' | 'insert_after' | 'all' },
 ): string {
+  const filter = opts?.filter || 'all';
   const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
   for (const b of batches) {
     if (b.status === 'dismissed') continue;
@@ -428,15 +532,23 @@ export function renderInlineProposalsForBlock(
     if (!v) continue;
     for (const h of v.hunks) {
       if (h.operation === 'insert_in_section') continue;
-      if (h.blockId === blockId && h.status === 'pending') {
-        matches.push({ batch: b, variantId: v.id, hunk: h });
-      }
+      if (h.blockId !== blockId || h.status !== 'pending') continue;
+      const isInsertAfter = h.operation === 'insert_after';
+      if (filter === 'replace' && isInsertAfter) continue;
+      if (filter === 'insert_after' && !isInsertAfter) continue;
+      matches.push({ batch: b, variantId: v.id, hunk: h });
     }
   }
   if (matches.length === 0) return '';
 
   return matches
-    .map(({ batch, variantId, hunk }) => renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds))
+    .map(({ batch, variantId, hunk }) =>
+      renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds, {
+        oldZh: opts?.oldZh,
+        bibEntries: opts?.bibEntries,
+        inPlace: filter === 'replace',
+      }),
+    )
     .join('');
 }
 
@@ -444,6 +556,7 @@ export function renderInlineProposalsForSection(
   sectionId: string,
   batches: ProposalBatch[],
   expandedProposalIds: Set<string>,
+  opts?: { bibEntries?: Record<string, BibEntry> },
 ): string {
   const matches: Array<{ batch: ProposalBatch; variantId: string; hunk: ProposalHunk }> = [];
   for (const b of batches) {
@@ -459,7 +572,9 @@ export function renderInlineProposalsForSection(
   if (matches.length === 0) return '';
 
   return matches
-    .map(({ batch, variantId, hunk }) => renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds))
+    .map(({ batch, variantId, hunk }) =>
+      renderProposalCardHtml(batch, variantId, hunk, expandedProposalIds, { bibEntries: opts?.bibEntries }),
+    )
     .join('');
 }
 
@@ -514,14 +629,14 @@ export function renderDiffView(params: {
       pair.status === 'unchanged'
         ? renderAcademicText(pair.oldBlock?.en || '', bibEntries)
         : pair.enTokens
-          ? renderDiffTokensHtml(pair.enTokens, 'old')
+          ? renderDiffTokensHtml(pair.enTokens, 'old', { bibEntries })
           : escHtml(pair.oldBlock?.en || '（无）');
 
     const newEnHtml =
       pair.status === 'unchanged'
         ? renderAcademicText(pair.newBlock?.en || '', bibEntries)
         : pair.enTokens
-          ? renderDiffTokensHtml(pair.enTokens, 'new')
+          ? renderDiffTokensHtml(pair.enTokens, 'new', { bibEntries })
           : escHtml(pair.newBlock?.en || '（已删）');
 
     const oldZhRaw = pair.oldBlock?.zh || pair.oldBlock?.captionZh || '';
@@ -529,17 +644,25 @@ export function renderDiffView(params: {
 
     const oldZhHtml =
       pair.status === 'unchanged'
-        ? escHtml(oldZhRaw || '（暂无译文）')
+        ? oldZhRaw
+          ? renderAcademicText(oldZhRaw, bibEntries)
+          : '（暂无译文）'
         : pair.zhTokens && pair.zhTokens.length > 0
-          ? renderDiffTokensHtml(pair.zhTokens, 'old')
-          : escHtml(oldZhRaw || '（无历史译文）');
+          ? renderDiffTokensHtml(pair.zhTokens, 'old', { bibEntries })
+          : oldZhRaw
+            ? renderAcademicText(oldZhRaw, bibEntries)
+            : '（无历史译文）';
 
     const newZhHtml =
       pair.status === 'unchanged'
-        ? escHtml(newZhRaw || '（暂无译文）')
+        ? newZhRaw
+          ? renderAcademicText(newZhRaw, bibEntries)
+          : '（暂无译文）'
         : pair.zhTokens && pair.zhTokens.length > 0
-          ? renderDiffTokensHtml(pair.zhTokens, 'new')
-          : escHtml(newZhRaw || '（暂无译文）');
+          ? renderDiffTokensHtml(pair.zhTokens, 'new', { bibEntries })
+          : newZhRaw
+            ? renderAcademicText(newZhRaw, bibEntries)
+            : '（暂无译文）';
 
     let bodyHtml = '';
 
@@ -547,13 +670,17 @@ export function renderDiffView(params: {
       const inlineEn =
         pair.status === 'unchanged'
           ? renderAcademicText(pair.newBlock?.en || pair.oldBlock?.en || '', bibEntries)
-          : renderDiffTokensHtml(pair.enTokens || [], 'inline');
+          : renderDiffTokensHtml(pair.enTokens || [], 'inline', { bibEntries });
       const inlineZh =
         pair.status === 'unchanged'
-          ? escHtml(newZhRaw || oldZhRaw || '（暂无译文）')
+          ? newZhRaw || oldZhRaw
+            ? renderAcademicText(newZhRaw || oldZhRaw, bibEntries)
+            : '（暂无译文）'
           : pair.zhTokens && pair.zhTokens.length > 0
-            ? renderDiffTokensHtml(pair.zhTokens, 'inline')
-            : escHtml(newZhRaw || oldZhRaw || '（暂无译文）');
+            ? renderDiffTokensHtml(pair.zhTokens, 'inline', { bibEntries })
+            : newZhRaw || oldZhRaw
+              ? renderAcademicText(newZhRaw || oldZhRaw, bibEntries)
+              : '（暂无译文）';
 
       if (viewMode === 'en') {
         bodyHtml = `<div class="bi-en">${inlineEn}</div>`;

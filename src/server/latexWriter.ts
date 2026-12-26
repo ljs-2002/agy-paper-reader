@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { PaperReaderStore, isPathInsideDir } from '../shared/store.js';
+import { PaperReaderStore, hashNormalizedText, isPathInsideDir } from '../shared/store.js';
 import { EditHistoryEntry, EditUnitRecord, PaperDocument } from '../shared/types.js';
-import { createDiskFileReader, parseLatexProjectFromReader } from './latexParser.js';
+import { cleanLatexToReadable, createDiskFileReader, parseLatexProjectFromReader } from './latexParser.js';
 import { readPdfPageCount } from './pdfImporter.js';
 
 export interface LatexEditSpec {
@@ -418,6 +418,52 @@ export class LatexWorkspaceManager {
       }
 
       if (unit.blockId) {
+        const enTexParas = (ed?.newRawTex || '')
+          .trim()
+          .split(/\r?\n[ \t]*\r?\n/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const zhParas = afterZh
+          .split(/\r?\n[ \t]*\r?\n/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+
+        if (enTexParas.length > 1 && zhParas.length > 1) {
+          const preferredBlocks = updatedPaper.sections
+            .flatMap((s) => s.blocks)
+            .filter((b) => (b.sourceSpan?.fileRelPath || '') === ed.fileRelPath);
+          const allBlocks = updatedPaper.sections.flatMap((s) => s.blocks);
+          const pool = preferredBlocks.length > 0 ? preferredBlocks : allBlocks;
+          const used = new Set<string>();
+          const matchedBlocks: typeof pool = [];
+          for (let pi = 0; pi < enTexParas.length; pi++) {
+            const targetHash = hashNormalizedText(cleanLatexToReadable(enTexParas[pi]));
+            const match = pool.find((b) => !used.has(b.id) && b.enHash === targetHash);
+            if (match) {
+              used.add(match.id);
+              matchedBlocks.push(match);
+            }
+          }
+          if (matchedBlocks.length > 0) {
+            let targets = matchedBlocks;
+            if (zhParas.length < matchedBlocks.length) {
+              const untranslated = matchedBlocks.filter((b) =>
+                b.type === 'figure' ? !b.captionZh?.trim() : !b.zh?.trim(),
+              );
+              if (zhParas.length === untranslated.length) {
+                targets = untranslated;
+              }
+            }
+            const assignCount = Math.min(zhParas.length, targets.length);
+            for (let pi = 0; pi < assignCount; pi++) {
+              const target = targets[pi];
+              if (target.type === 'figure') figZhPatch[target.id] = zhParas[pi];
+              else paraZhPatch[target.id] = zhParas[pi];
+            }
+            continue;
+          }
+        }
+
         const blk = findBlockById(updatedPaper, unit.blockId);
         if (blk?.type === 'figure') {
           figZhPatch[unit.blockId] = afterZh;
