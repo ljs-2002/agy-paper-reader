@@ -1033,6 +1033,7 @@ function buildRevisionProposalPrompt(params: {
   existingBatchId?: string;
   existingHunkId?: string;
   isEmptySection?: boolean;
+  autoApply?: boolean;
 }): string {
   const {
     paper,
@@ -1045,6 +1046,7 @@ function buildRevisionProposalPrompt(params: {
     existingBatchId,
     existingHunkId,
     isEmptySection,
+    autoApply,
   } = params;
   const reqSkillsAttr = getBoundAgentSkillTagAttr(paper);
   const tagParts = [`[paper-reader-revise: paper_id=${paper.paperId}`];
@@ -1054,6 +1056,7 @@ function buildRevisionProposalPrompt(params: {
   if (chapterFile) tagParts.push(`chapter_file=${chapterFile}`);
   if (existingBatchId) tagParts.push(`batch_id=${existingBatchId}`);
   if (existingHunkId) tagParts.push(`hunk_id=${existingHunkId}`);
+  if (autoApply) tagParts.push('auto_apply=1');
   if (reqSkillsAttr) tagParts.push(reqSkillsAttr);
   tagParts.push(`variants=${variants}]`);
 
@@ -1078,7 +1081,9 @@ function buildRevisionProposalPrompt(params: {
   if (glossaryBlock) lines.push(glossaryBlock);
   lines.push(
     '',
-    `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}",${note ? ` note_id="${note.id}",` : ''} ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
+    autoApply
+      ? `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}",${note ? ` note_id="${note.id}",` : ''} auto_apply=true, ...) 直接写入 .tex 并同步中文（跳过内联确认卡片，保留 Ctrl+Z 撤销）。`
+      : `请先按需调用 get_paper_context(paper_id="${paper.paperId}", ...) 读取完整原始 LaTeX 上下文，然后直接调用 propose_revisions(paper_id="${paper.paperId}",${note ? ` note_id="${note.id}",` : ''} ...) 提交结构化修改提案（不要直接覆盖写盘）。`,
     ...(isEmptySection && sectionId
       ? [`该章节目前为空，请在 hunk 中设置 operation="insert_in_section" 与 section_id="${sectionId}" 插入新起草段落。`]
       : []),
@@ -4524,6 +4529,12 @@ document.addEventListener('click', async (e) => {
               <option value="3">3 份对比候选（方案 A / B / C）</option>
             </select>
           </div>
+          <div class="form-row">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+              <input type="checkbox" id="quickReviseAutoApply" />
+              <span>直接写入 .tex（跳过确认卡片，自动同步中文，支持 Ctrl+Z 撤销）</span>
+            </label>
+          </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
             <button class="icon-btn" data-action="close-generic-modal">取消</button>
             <button class="icon-btn primary" data-action="submit-quick-revise" data-block-id="${escHtml(bid)}" data-sec-id="${escHtml(sid)}">发送给 Agent</button>
@@ -4557,6 +4568,12 @@ document.addEventListener('click', async (e) => {
               <option value="2">2 份对比候选</option>
             </select>
           </div>
+          <div class="form-row">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+              <input type="checkbox" id="quickReviseAutoApply" ${isEmpty ? 'checked' : ''} />
+              <span>直接写入 .tex（跳过确认卡片，自动同步中文，支持 Ctrl+Z 撤销）</span>
+            </label>
+          </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
             <button class="icon-btn" data-action="close-generic-modal">取消</button>
             <button class="icon-btn primary" data-action="submit-quick-revise" data-sec-id="${escHtml(sid)}" ${isEmpty ? 'data-is-empty="1"' : ''}>发送给 Agent</button>
@@ -4584,6 +4601,12 @@ document.addEventListener('click', async (e) => {
               <option value="2">2 份对比候选</option>
             </select>
           </div>
+          <div class="form-row">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+              <input type="checkbox" id="quickReviseAutoApply" />
+              <span>直接写入 .tex（跳过确认卡片，自动同步中文，支持 Ctrl+Z 撤销）</span>
+            </label>
+          </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
             <button class="icon-btn" data-action="close-generic-modal">取消</button>
             <button class="icon-btn primary" data-action="submit-quick-revise" data-chapter="${escHtml(ch)}">发送给 Agent</button>
@@ -4597,6 +4620,7 @@ document.addEventListener('click', async (e) => {
       if (!state.paper) break;
       const ta = document.getElementById('quickReviseText') as HTMLTextAreaElement | null;
       const varSel = document.getElementById('quickReviseVariants') as HTMLSelectElement | null;
+      const autoApply = Boolean((document.getElementById('quickReviseAutoApply') as HTMLInputElement | null)?.checked);
       const isEmptySection = actEl.dataset.isEmpty === '1';
       const prompt = buildRevisionProposalPrompt({
         paper: state.paper,
@@ -4605,13 +4629,24 @@ document.addEventListener('click', async (e) => {
         chapterFile: actEl.dataset.chapter || undefined,
         instruction:
           ta?.value.trim() ||
-          (isEmptySection ? '请按顶会学术标准起草本节初稿并提交内联新增提案' : '请按顶会学术标准润色并提交内联修改提案'),
-        variants: Number(varSel?.value || '1'),
+          (isEmptySection
+            ? autoApply
+              ? '请按顶会学术标准直接起草本节初稿并写入 .tex（同步附带中文译文）'
+              : '请按顶会学术标准起草本节初稿并提交内联新增提案'
+            : '请按顶会学术标准润色并提升表达严谨度'),
+        variants: autoApply ? 1 : Number(varSel?.value || '1'),
         isEmptySection,
+        autoApply,
       });
       closeGenericModal();
       const ok = await sendToAgent(prompt);
-      if (ok) showToast('已发给 Agent，提案生成后将在对应段落内联显示');
+      if (ok) {
+        showToast(
+          autoApply
+            ? '已请求 Agent 直接起草/写入 .tex 并同步中文（完成后自动刷新，可 Ctrl+Z 撤销）'
+            : '已发给 Agent，提案生成后将在对应段落内联显示',
+        );
+      }
       break;
     }
     case 'revise-from-note':

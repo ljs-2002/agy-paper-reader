@@ -1837,3 +1837,204 @@ test('Batch notes upsert, multi-note proposal linkage, auto-clear on accept, pre
     fs.rmSync(projDir, { recursive: true, force: true });
   }
 });
+
+test('Direct-write auto_apply mode: empty section draft with equation skips equation ZH, zero open cards, Ctrl+Z undo, and note auto-clear', async () => {
+  const dataDir = makeTempDir('pr-autoapply-data-');
+  const projDir = makeTempDir('pr-autoapply-proj-');
+  try {
+    createSampleLatexProject(projDir, false);
+    // Add an empty Discussion section into main.tex
+    const discFile = path.join(projDir, 'sections', 'discussion.tex');
+    fs.writeFileSync(discFile, '\\section{Discussion}\n', 'utf8');
+    const mainPath = path.join(projDir, 'main.tex');
+    const mainTex = fs.readFileSync(mainPath, 'utf8');
+    fs.writeFileSync(
+      mainPath,
+      mainTex.replace('\\include{sections/method}', '\\include{sections/method}\n\\input{sections/discussion}'),
+      'utf8',
+    );
+
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'import_latex_project', arguments: { project_dir: projDir } },
+      },
+    ]);
+    const paperId = s1.get(2).result.structuredContent.paperId;
+
+    const s1b = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const paper = s1b.get(2).result.structuredContent.paper;
+    const disc = paper.sections.find((s) => s.titleEn.includes('Discussion'));
+    const intro = paper.sections.find((s) => s.titleEn.includes('Introduction'));
+    assert.ok(disc, 'Discussion section should exist');
+    assert.equal(disc.blocks.length, 0, 'Discussion section should start empty');
+
+    const draftTex = [
+      'First discussion paragraph analyzes the latency bound \\cite{smith2025fast}.',
+      '\\begin{equation}\n\\alpha = \\beta + 1\n\\label{eq:disc}\n\\end{equation}',
+      'Second discussion paragraph summarizes practical limitations.',
+    ].join('\n\n');
+    const draftZh = [
+      '第一段讨论分析延迟上界 \\cite{smith2025fast}。',
+      '第二段讨论总结实际部署局限。',
+    ].join('\n\n');
+
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: 'Direct draft Discussion',
+            auto_apply: true,
+            variants: [
+              {
+                id: 'v1',
+                label: 'Draft',
+                hunks: [
+                  {
+                    operation: 'insert_in_section',
+                    section_id: disc.id,
+                    proposed_tex: draftTex,
+                    proposed_zh: draftZh,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_proposals', arguments: { paper_id: paperId, status: 'open' } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+
+    const applyRes = s2.get(2).result.structuredContent;
+    assert.equal(applyRes.autoApplied, true);
+    assert.equal(s2.get(3).result.structuredContent.batches.length, 0, 'No pending proposal cards should remain open');
+
+    const discOnDisk = fs.readFileSync(discFile, 'utf8');
+    assert.ok(discOnDisk.includes('First discussion paragraph'));
+    assert.ok(discOnDisk.includes('\\alpha = \\beta + 1'));
+    assert.ok(discOnDisk.includes('Second discussion paragraph'));
+
+    const discAfter = s2.get(4).result.structuredContent.paper.sections.find((s) => s.id === disc.id);
+    assert.equal(discAfter.blocks.length, 3);
+    assert.equal(discAfter.blocks[0].type, 'paragraph');
+    assert.equal(discAfter.blocks[0].zh, '第一段讨论分析延迟上界 \\cite{smith2025fast}。');
+    assert.equal(discAfter.blocks[0].zhStale, false);
+    assert.equal(discAfter.blocks[1].type, 'equation');
+    assert.ok(!discAfter.blocks[1].zh, 'Equation block must NOT steal a Chinese paragraph');
+    assert.equal(discAfter.blocks[2].type, 'paragraph');
+    assert.equal(discAfter.blocks[2].zh, '第二段讨论总结实际部署局限。');
+    assert.equal(discAfter.blocks[2].zhStale, false);
+
+    // Undo in 1 step restores empty Discussion section on disk
+    const s3 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_undo_edit', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const discUndone = fs.readFileSync(discFile, 'utf8');
+    assert.ok(!discUndone.includes('First discussion paragraph'), 'Undo must remove drafted text');
+    assert.equal(
+      s3.get(2).result.structuredContent.paper.sections.find((s) => s.id === disc.id).blocks.length,
+      0,
+    );
+
+    // Also test auto_apply replace clears linked note immediately
+    const b0 = intro.blocks[0];
+    const now = new Date().toISOString();
+    const n1 = {
+      id: 'n_auto_1',
+      type: 'section',
+      targetKind: 'block',
+      targetId: b0.id,
+      sectionId: intro.id,
+      sectionLabel: 'Introduction',
+      tagId: 'revise',
+      highlights: [],
+      comment: 'Tighten intro directly.',
+      messages: [],
+      status: 'draft',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const s4 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_save_note', arguments: { paper_id: paperId, note: n1 } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: 'Auto-apply intro tweak',
+            auto_apply: true,
+            note_ids: [n1.id],
+            variants: [
+              {
+                id: 'v1',
+                label: 'Direct',
+                hunks: [
+                  {
+                    block_id: b0.id,
+                    note_id: n1.id,
+                    proposed_tex: 'Web graphs demand scalable reasoning \\cite{smith2025fast}.',
+                    proposed_zh: '网页图需要可扩展推理方法 \\cite{smith2025fast}。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'list_paper_notes', arguments: { paper_id: paperId } },
+      },
+    ]);
+    assert.deepEqual(s4.get(3).result.structuredContent.clearedNoteIds, [n1.id]);
+    assert.equal(JSON.parse(s4.get(4).result.content[0].text).notes.length, 0);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});

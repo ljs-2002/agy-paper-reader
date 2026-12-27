@@ -17,16 +17,17 @@ When the user sends a message from the **Paper Reader** UI (or asks to import/re
    - In Write Mode (`mode=write`): for notes that clearly request concrete text changes (especially tagged `待修改`), you may also submit inline revision proposals directly via `propose_revisions(paper_id=..., note_ids=[...], ...)` (pass each hunk's `note_id`; never overwrite `.tex` directly on disk).
 
 3. **Inline Revision Proposals (`[paper-reader-revise: ...]`, `[paper-reader-revise-batch: ...]`, and `[paper-reader-revise-from-review: ...]`):**
-   - Extract `paper_id` and any `block_id`, `section_id`, `chapter_file`, `note_id`, `note_ids`, `review_item_id`, `batch_id`, `variants`, `required_skills` from the tag.
+   - Extract `paper_id` and any `block_id`, `section_id`, `chapter_file`, `note_id`, `note_ids`, `review_item_id`, `batch_id`, `variants`, `auto_apply`, `required_skills` from the tag.
    - If `required_skills` / bound `SKILL.md` paths are present, read them first per Rule 0 before drafting any edit.
    - Call `get_paper_context` (with `include_raw_tex=true` for LaTeX projects) and `list_review_items` if needed. Strictly respect any bound writing skills and project glossary / style rules included in the prompt.
-   - **Never overwrite `.tex` source files directly on disk.** Instead, call `propose_revisions(paper_id=..., ...)` to submit structured inline proposals directly to the UI:
-     - Pass `note_id` or `note_ids` (top-level and per-hunk `note_id` when addressing multiple notes) so Paper Reader links the notes and automatically clears completed notes once the user accepts the proposal.
-     - Provide the requested number of candidate `variants` (e.g., 1, 2, or 3 distinct styles/strategies).
-     - Each hunk MUST contain the complete replacement `proposed_tex` AND an accurate synchronized Chinese translation `proposed_zh` (keeping exact `\cite{...}`, `\ref{...}`, `\eqref{...}`, and `$...$` commands verbatim so interactive citation/reference pills render on the Chinese side too).
+   - **Never overwrite `.tex` source files directly on disk with raw file tools.** Instead, call `propose_revisions(paper_id=..., ...)` (which handles both reviewable inline proposals and direct-write drafting):
+     - If `auto_apply=1` is present in the tag (or the user explicitly requests direct-write / initial draft without proposal cards), pass `auto_apply=true` to `propose_revisions(...)` so it atomically writes `.tex`, syncs `proposed_zh` 1-to-1 immediately, skips pending approval cards, and records a `Ctrl+Z` undo step.
+     - Pass `note_id` or `note_ids` (top-level and per-hunk `note_id` when addressing multiple notes) so Paper Reader links the notes and automatically clears completed notes once the user accepts the proposal (or immediately on `auto_apply=true`).
+     - Provide the requested number of candidate `variants` (e.g., 1, 2, or 3 distinct styles/strategies; 1 when `auto_apply=true`).
+     - Each hunk MUST contain the complete replacement/draft `proposed_tex` AND an accurate synchronized Chinese translation `proposed_zh` (keeping exact `\cite{...}`, `\ref{...}`, `\eqref{...}`, and `$...$` commands verbatim so interactive citation/reference pills render on the Chinese side too).
      - If changing a paragraph affects terminology, claims, or notation in other paragraphs/chapters, include additional hunks with `role="ripple"` in the same variant.
      - For `[paper-reader-revise-from-review: ...]`, pass `review_item_id` to `propose_revisions` so the review item's disposition automatically transitions to `proposal_linked`.
-   - Briefly summarize your proposed edits and trade-offs in chat so the user can accept, dismiss, or iterate inline.
+   - Briefly summarize your proposed/applied edits and trade-offs in chat.
 
 4. **Progressive Translation (`[paper-reader-translate: ...]`):**
    - Check the `engine=...` attribute in the tag:
@@ -46,5 +47,5 @@ When the user sends a message from the **Paper Reader** UI (or asks to import/re
    - When the user asks in normal chat (e.g., the floating `Ask anything` bar) to draft, write, polish, or revise a `.tex` paper inside the current workspace:
      1. First call `get_paper_context(project_dir=<workspace_or_tex_dir>)` to check whether the paper is imported in Paper Reader and retrieve its `paperId`, sections/blocks, merged `glossary`, and lightweight `boundAgentSkills` references.
      2. If imported: read any `boundAgentSkills` `SKILL.md` files that have **not** already been read verbatim earlier in this conversation (never duplicate-read), and follow the merged `glossary` rules.
-     3. By default (unless the user explicitly asks to overwrite `.tex` files directly on disk), submit edits via `propose_revisions` (`operation="replace"`, `"insert_after"`, or `"insert_in_section"` for empty sections) with synchronized `proposed_zh` so changes appear as reviewable inline cards.
-     4. If the user explicitly asks to write `.tex` files directly on disk (bypassing inline proposal review), after editing the `.tex` files call `update_translations(paper_id=..., ...)` for the changed/added paragraphs (skipping `equation` / `skipTranslation: true` blocks) so Paper Reader's bilingual view stays in sync.
+     3. By default (unless the user explicitly asks to bypass inline proposal review), submit edits via `propose_revisions` (`operation="replace"`, `"insert_after"`, or `"insert_in_section"` for empty sections) with synchronized `proposed_zh` so changes appear as reviewable inline cards.
+     4. When the user explicitly asks to write directly to `.tex` without proposal cards (e.g., "直接写入", "先写初稿不要提案", "直接写盘"), **prefer `propose_revisions(paper_id=..., ..., auto_apply=true)`** so `.tex` is written atomically, `proposed_zh` syncs 1-to-1 immediately (skipping equations/metadata), and `Ctrl+Z` undo is preserved. Only fall back to calling `update_translations(paper_id=..., ...)` afterwards if `.tex` files were edited directly with file-editing tools.

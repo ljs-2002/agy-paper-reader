@@ -439,6 +439,41 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     };
   }
 
+  function buildLatexEditsForHunks(
+    paper: PaperDocument,
+    hunks: ProposalHunk[],
+  ): { ok: true; edits: LatexEditSpec[] } | { ok: false; error: string } {
+    const coalesced: ProposalHunk[] = [];
+    const insertBySecIdx = new Map<string, number>();
+    for (const h of hunks) {
+      if ((h.operation || 'replace') === 'insert_in_section' && h.sectionId) {
+        const existingIdx = insertBySecIdx.get(h.sectionId);
+        if (existingIdx !== undefined) {
+          const prev = coalesced[existingIdx];
+          const joinedTex = [prev.proposedTex.trim(), h.proposedTex.trim()].filter(Boolean).join('\n\n');
+          const joinedZh = [prev.proposedZh?.trim(), h.proposedZh?.trim()].filter(Boolean).join('\n\n');
+          coalesced[existingIdx] = {
+            ...prev,
+            proposedTex: joinedTex,
+            proposedEn: cleanLatexToReadable(joinedTex),
+            proposedZh: joinedZh || undefined,
+          };
+          continue;
+        }
+        insertBySecIdx.set(h.sectionId, coalesced.length);
+      }
+      coalesced.push(h);
+    }
+
+    const edits: LatexEditSpec[] = [];
+    for (const h of coalesced) {
+      const built = buildLatexEditForProposalHunk(paper, h);
+      if (!built.ok) return built;
+      edits.push(built.edit);
+    }
+    return { ok: true, edits };
+  }
+
   // 1. UI HTML resource
   server.registerResource(
     'paper-reader-ui',
@@ -643,11 +678,18 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
     {
       title: 'Propose Inline Paper Revisions (Single or Multi-Variant)',
       description:
-        'Submit reviewable inline revision proposals (1 or more candidate variants, supporting replace, insert_after, and insert_in_section for drafting empty sections, plus ripple/consistency edits across chapters) to Paper Reader. ALWAYS include synchronized proposed_zh when updating bilingual papers so accepting updates both EN .tex and ZH immediately.',
+        'Submit reviewable inline revision proposals (1 or more candidate variants, supporting replace, insert_after, and insert_in_section for drafting empty sections, plus ripple/consistency edits across chapters) to Paper Reader. Set auto_apply: true to write the first variant directly to .tex on disk with Ctrl+Z undo and instant 1-to-1 Chinese sync (skipping pending approval cards — ideal for initial drafting). ALWAYS include synchronized proposed_zh when updating bilingual papers.',
       inputSchema: {
         paper_id: z.string(),
         title: z.string().describe('Short summary of this revision batch'),
         source: z.enum(['agent', 'llm']).optional().default('agent'),
+        auto_apply: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            'When true, immediately apply the first variant directly to .tex on disk with Ctrl+Z undo and synchronized Chinese translations, skipping pending inline approval cards.',
+          ),
         note_id: z.string().optional().describe('Optional note ID that triggered this revision'),
         note_ids: z.array(z.string()).optional().describe('Optional list of note IDs addressed by this revision batch'),
         review_item_id: z.string().optional().describe('Optional review item ID linked to this revision'),
@@ -686,7 +728,7 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
           .min(1),
       },
     },
-    async ({ paper_id, title, source, note_id, note_ids, review_item_id, scope_label, reply_markdown, variants }) => {
+    async ({ paper_id, title, source, auto_apply, note_id, note_ids, review_item_id, scope_label, reply_markdown, variants }) => {
       const paper = store.getPaper(paper_id);
       if (!paper) {
         return { isError: true, content: [{ type: 'text', text: `Paper not found: ${paper_id}` }] };
@@ -792,6 +834,85 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
         createdAt: now,
         updatedAt: now,
       };
+
+      if (auto_apply) {
+        const firstVariant = normalizedVariants[0];
+        let updatedPaper = paper;
+        if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
+          const built = buildLatexEditsForHunks(paper, firstVariant.hunks);
+          if (!built.ok) {
+            return { isError: true, content: [{ type: 'text', text: built.error }] };
+          }
+          const applied = await workspace.applyLatexEdits(paper_id, built.edits, {
+            summary: `直接写入：${batch.title} (${firstVariant.hunks.length} 处)`,
+            source: 'proposal',
+            proposalBatchId: batch.id,
+            proposalVariantId: firstVariant.id,
+            proposalHunkIds: firstVariant.hunks.map((h) => h.id),
+          });
+          if (!applied.ok) {
+            return { isError: true, content: [{ type: 'text', text: applied.error || 'Auto-apply failed' }] };
+          }
+          updatedPaper = applied.paper!;
+        } else {
+          for (const h of firstVariant.hunks) {
+            const loc = findBlockLocation(paper, h.blockId);
+            if (loc) {
+              loc.block.en = h.proposedEn || cleanLatexToReadable(h.proposedTex);
+              if (h.proposedZh) {
+                loc.block.zh = h.proposedZh;
+                loc.block.zhStale = false;
+              }
+            }
+          }
+          updatedPaper = store.upsertPaper(paper);
+        }
+
+        for (const h of firstVariant.hunks) {
+          h.status = 'accepted';
+        }
+        batch.status = 'resolved';
+        const saved = store.saveProposalBatch(paper_id, batch);
+
+        let clearedNoteIds: string[] = [];
+        if (allLinkedNoteIds.length > 0) {
+          try {
+            clearedNoteIds = store.deleteNotes(paper_id, allLinkedNoteIds).deletedIds;
+          } catch {
+            // ignore missing notes
+          }
+        }
+        if (review_item_id) {
+          try {
+            store.linkProposalToReviewItem(paper_id, review_item_id, batch.id);
+          } catch {
+            // ignore missing review item
+          }
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                `Auto-applied "${batch.title}" directly to disk (id: ${batch.id}, ${firstVariant.hunks.length} hunk(s), ` +
+                `paperRev: ${updatedPaper.paperRev}, proposalsRev: ${saved.proposalsRev}; Ctrl+Z undoable).` +
+                (clearedNoteIds.length ? ` Cleared note(s): ${clearedNoteIds.join(', ')}.` : '') +
+                (missingBlockIds.length ? ` Warning: unknown block_ids: ${missingBlockIds.join(', ')}` : ''),
+            },
+          ],
+          structuredContent: {
+            paperId: paper_id,
+            batchId: batch.id,
+            autoApplied: true,
+            appliedHunkCount: firstVariant.hunks.length,
+            paperRev: updatedPaper.paperRev,
+            proposalsRev: saved.proposalsRev,
+            clearedNoteIds,
+            missingBlockIds,
+          },
+        };
+      }
 
       const saved = store.saveProposalBatch(paper_id, batch);
 
@@ -1698,15 +1819,11 @@ export function createPaperReaderServer(store: PaperReaderStore, pluginRoot: str
 
       let updatedPaper = paper;
       if (paper.sourceType === 'latex' && paper.latex?.projectDir) {
-        const edits: LatexEditSpec[] = [];
-        for (const h of pending) {
-          const built = buildLatexEditForProposalHunk(paper, h);
-          if (!built.ok) {
-            return { isError: true, content: [{ type: 'text', text: built.error }] };
-          }
-          edits.push(built.edit);
+        const built = buildLatexEditsForHunks(paper, pending);
+        if (!built.ok) {
+          return { isError: true, content: [{ type: 'text', text: built.error }] };
         }
-        const applied = await workspace.applyLatexEdits(paper_id, edits, {
+        const applied = await workspace.applyLatexEdits(paper_id, built.edits, {
           summary: `批量接受提案：${batch.title} (${pending.length} 处)`,
           source: 'proposal',
           proposalBatchId: batch.id,

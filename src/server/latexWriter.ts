@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PaperReaderStore, hashNormalizedText, isPathInsideDir } from '../shared/store.js';
-import { EditHistoryEntry, EditUnitRecord, PaperDocument } from '../shared/types.js';
+import { EditHistoryEntry, EditUnitRecord, PaperDocument, isBlockTranslatable } from '../shared/types.js';
 import { cleanLatexToReadable, createDiskFileReader, parseLatexProjectFromReader } from './latexParser.js';
 import { readPdfPageCount } from './pdfImporter.js';
 
@@ -387,31 +387,67 @@ export class LatexWorkspaceManager {
           candidateSections.length > 0
             ? candidateSections
             : updatedPaper.sections.filter((s) => s.sourceFile === ed.fileRelPath);
-        const newBlocks = searchSections
+        const candidateBlocks = searchSections
           .flatMap((s) => s.blocks)
           .filter((b) => !beforeBlockIds.has(b.id) && !claimedNewBlockIds.has(b.id));
-        if (newBlocks.length === 1) {
-          const nb = newBlocks[0];
+
+        const texParas = ed.insertedTex
+          .trim()
+          .split(/\r?\n[ \t]*\r?\n/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        let matchedNewBlocks: typeof candidateBlocks = [];
+        if (texParas.length > 0 && candidateBlocks.length > 0) {
+          const used = new Set<string>();
+          for (const tp of texParas) {
+            const targetHash = hashNormalizedText(cleanLatexToReadable(tp));
+            const match = candidateBlocks.find((b) => !used.has(b.id) && b.enHash === targetHash);
+            if (match) {
+              used.add(match.id);
+              matchedNewBlocks.push(match);
+            }
+          }
+          if (matchedNewBlocks.length < candidateBlocks.length && matchedNewBlocks.length === 0) {
+            matchedNewBlocks = candidateBlocks;
+          } else if (matchedNewBlocks.length < candidateBlocks.length) {
+            for (const b of candidateBlocks) {
+              if (!used.has(b.id)) matchedNewBlocks.push(b);
+            }
+          }
+        } else {
+          matchedNewBlocks = candidateBlocks;
+        }
+
+        const translatableTargets = matchedNewBlocks.filter((b) => isBlockTranslatable(b));
+        const targets = translatableTargets.length > 0 ? translatableTargets : matchedNewBlocks;
+
+        if (targets.length === 1) {
+          const nb = targets[0];
           claimedNewBlockIds.add(nb.id);
           if (nb.type === 'figure') figZhPatch[nb.id] = afterZh;
           else paraZhPatch[nb.id] = afterZh;
-        } else if (newBlocks.length > 1) {
+        } else if (targets.length > 1) {
           const zhParts = afterZh
             .split(/\r?\n\s*\r?\n/)
             .map((p) => p.trim())
             .filter(Boolean);
-          if (zhParts.length === newBlocks.length) {
-            for (let bi = 0; bi < newBlocks.length; bi++) {
-              const nb = newBlocks[bi];
-              claimedNewBlockIds.add(nb.id);
-              if (nb.type === 'figure') figZhPatch[nb.id] = zhParts[bi];
-              else paraZhPatch[nb.id] = zhParts[bi];
-            }
-          } else {
-            const nb = newBlocks[0];
+          if (zhParts.length <= 1) {
+            const nb = targets[0];
             claimedNewBlockIds.add(nb.id);
             if (nb.type === 'figure') figZhPatch[nb.id] = afterZh;
             else paraZhPatch[nb.id] = afterZh;
+          } else {
+            const pairCount = Math.min(zhParts.length, targets.length);
+            for (let bi = 0; bi < pairCount; bi++) {
+              const nb = targets[bi];
+              claimedNewBlockIds.add(nb.id);
+              const val =
+                bi === pairCount - 1 && zhParts.length > targets.length
+                  ? zhParts.slice(bi).join('\n\n')
+                  : zhParts[bi];
+              if (nb.type === 'figure') figZhPatch[nb.id] = val;
+              else paraZhPatch[nb.id] = val;
+            }
           }
         }
         continue;
