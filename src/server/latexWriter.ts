@@ -387,39 +387,67 @@ export class LatexWorkspaceManager {
           candidateSections.length > 0
             ? candidateSections
             : updatedPaper.sections.filter((s) => s.sourceFile === ed.fileRelPath);
-        const candidateBlocks = searchSections
-          .flatMap((s) => s.blocks)
-          .filter((b) => !beforeBlockIds.has(b.id) && !claimedNewBlockIds.has(b.id));
+        const allSectionBlocks = searchSections.flatMap((s) => s.blocks);
+        const sameFileBlocks = updatedPaper.sections
+          .filter((s) => s.sourceFile === ed.fileRelPath)
+          .flatMap((s) => s.blocks);
+        const isFloatInsert = /^\\begin\{(?:table|figure)/i.test(ed.insertedTex.trim());
 
         const texParas = ed.insertedTex
           .trim()
           .split(/\r?\n[ \t]*\r?\n/)
           .map((p) => p.trim())
           .filter(Boolean);
-        let matchedNewBlocks: typeof candidateBlocks = [];
-        if (texParas.length > 0 && candidateBlocks.length > 0) {
+
+        // 1. Match inserted paragraphs by enHash against ALL blocks in searchSections (then same-file) first,
+        //    so inserting before an existing table/block never confuses shifted positional IDs.
+        let matchedNewBlocks: typeof allSectionBlocks = [];
+        if (texParas.length > 0) {
+          const hashPool = allSectionBlocks.length > 0 ? allSectionBlocks : sameFileBlocks;
           const used = new Set<string>();
           for (const tp of texParas) {
             const targetHash = hashNormalizedText(cleanLatexToReadable(tp));
-            const match = candidateBlocks.find((b) => !used.has(b.id) && b.enHash === targetHash);
+            const match = hashPool.find(
+              (b) => !used.has(b.id) && !claimedNewBlockIds.has(b.id) && b.enHash === targetHash,
+            );
             if (match) {
               used.add(match.id);
               matchedNewBlocks.push(match);
             }
           }
-          if (matchedNewBlocks.length < candidateBlocks.length && matchedNewBlocks.length === 0) {
-            matchedNewBlocks = candidateBlocks;
-          } else if (matchedNewBlocks.length < candidateBlocks.length) {
-            for (const b of candidateBlocks) {
-              if (!used.has(b.id)) matchedNewBlocks.push(b);
+          // Try same-file fallback for any unmatched paragraphs if searchSections didn't cover everything
+          if (matchedNewBlocks.length === 0 && sameFileBlocks.length > allSectionBlocks.length) {
+            for (const tp of texParas) {
+              const targetHash = hashNormalizedText(cleanLatexToReadable(tp));
+              const match = sameFileBlocks.find(
+                (b) => !used.has(b.id) && !claimedNewBlockIds.has(b.id) && b.enHash === targetHash,
+              );
+              if (match) {
+                used.add(match.id);
+                matchedNewBlocks.push(match);
+              }
             }
           }
-        } else {
-          matchedNewBlocks = candidateBlocks;
         }
 
+        // 2. Fallback to newly appeared block IDs if hash matching found nothing
+        if (matchedNewBlocks.length === 0) {
+          matchedNewBlocks = allSectionBlocks.filter(
+            (b) => !beforeBlockIds.has(b.id) && !claimedNewBlockIds.has(b.id),
+          );
+        }
+
+        // 3. Guard: when inserting prose, never let a table/figure block steal prose Chinese
+        const proseTargets = !isFloatInsert
+          ? matchedNewBlocks.filter((b) => b.type === 'paragraph' || b.type === 'callout')
+          : [];
         const translatableTargets = matchedNewBlocks.filter((b) => isBlockTranslatable(b));
-        const targets = translatableTargets.length > 0 ? translatableTargets : matchedNewBlocks;
+        const targets =
+          proseTargets.length > 0
+            ? proseTargets
+            : translatableTargets.length > 0
+              ? translatableTargets
+              : matchedNewBlocks;
 
         if (targets.length === 1) {
           const nb = targets[0];
@@ -483,10 +511,16 @@ export class LatexWorkspaceManager {
           if (matchedBlocks.length > 0) {
             let targets = matchedBlocks;
             if (zhParas.length < matchedBlocks.length) {
+              const proseOnly = matchedBlocks.filter(
+                (b) => b.type === 'paragraph' || b.type === 'callout',
+              );
               const untranslated = matchedBlocks.filter((b) =>
                 b.type === 'figure' ? !b.captionZh?.trim() : !b.zh?.trim(),
               );
-              if (zhParas.length === untranslated.length) {
+              if (proseOnly.length >= zhParas.length) {
+                const untranslatedProse = proseOnly.filter((b) => !b.zh?.trim());
+                targets = zhParas.length === untranslatedProse.length ? untranslatedProse : proseOnly;
+              } else if (zhParas.length === untranslated.length) {
                 targets = untranslated;
               }
             }

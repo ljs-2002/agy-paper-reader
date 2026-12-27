@@ -1253,6 +1253,19 @@ export function parseLatexProjectFromReader(
         const capEn = capRaw ? cleanLatexToReadable(capRaw) : '';
         const labels = extractLabels(tok.rawTex);
         const readable = capEn ? `**Table:** ${capEn}` : cleanLatexToReadable(tok.rawTex);
+        let expandedTableTex: string | undefined;
+        if (/\\input\s*\{/.test(tok.rawTex)) {
+          let replacedAny = false;
+          const expanded = tok.rawTex.replace(/\\input\s*\{([^}]+)\}/g, (full, targetRaw) => {
+            const resolved = resolveIncludedTexPath(reader, tok.fileRelPath, String(targetRaw).trim());
+            if (!resolved) return full;
+            const incText = reader.readText(resolved);
+            if (incText === null) return full;
+            replacedAny = true;
+            return incText;
+          });
+          if (replacedAny) expandedTableTex = expanded;
+        }
         sec.blocks.push({
           id: blockId,
           type: 'table',
@@ -1268,7 +1281,7 @@ export function parseLatexProjectFromReader(
             endLine,
             rawHash,
           },
-          meta: { env, labels },
+          meta: { env, labels, ...(expandedTableTex ? { expandedTableTex } : {}) },
         });
         continue;
       }

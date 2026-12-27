@@ -2038,3 +2038,136 @@ test('Direct-write auto_apply mode: empty section draft with equation skips equa
     fs.rmSync(projDir, { recursive: true, force: true });
   }
 });
+
+test('LaTeX table nested \\input expansion, prose insert never steals table ZH, and Pass C auto-heal rescues misassigned prose', async () => {
+  const dataDir = makeTempDir('pr-table-data-');
+  const projDir = makeTempDir('pr-table-proj-');
+  try {
+    createSampleLatexProject(projDir, false);
+    fs.mkdirSync(path.join(projDir, 'tables'), { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, 'tables', 'tbl_body.tex'),
+      `\\begin{tabular}{lcc}
+\\toprule
+Method & Macro-F1 & Gain \\\\
+\\midrule
+Baseline & 67.61\\% & -- \\\\
+\\textbf{Ours} & \\textbf{77.06\\%} & +9.45\\% \\\\
+\\bottomrule
+\\end{tabular}
+`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projDir, 'sections', 'eval.tex'),
+      `\\section{Evaluation}
+\\begin{table*}[t]
+\\caption{Closed-world Macro-F1 (\\%) across six heterogeneous backbones.}
+\\label{tab:tbl3}
+\\input{tables/tbl_body}
+\\end{table*}
+`,
+      'utf8',
+    );
+    const mainPath = path.join(projDir, 'main.tex');
+    fs.writeFileSync(
+      mainPath,
+      fs.readFileSync(mainPath, 'utf8').replace('\\include{sections/method}', '\\include{sections/method}\n\\input{sections/eval}'),
+      'utf8',
+    );
+
+    const s1 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'import_latex_project', arguments: { project_dir: projDir } },
+      },
+    ]);
+    const paperId = s1.get(2).result.structuredContent.paperId;
+
+    const s1b = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const evalSec = s1b.get(2).result.structuredContent.paper.sections.find((s) => s.titleEn.includes('Evaluation'));
+    const tblBlk = evalSec.blocks[0];
+    assert.equal(tblBlk.type, 'table');
+    assert.ok(tblBlk.meta?.expandedTableTex?.includes('\\begin{tabular}'), 'Nested \\input table body must be expanded in meta.expandedTableTex');
+
+    // Insert prose paragraph right after the table via auto_apply -> table block must NOT receive prose ZH
+    const s2 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_revisions',
+          arguments: {
+            paper_id: paperId,
+            title: 'Add eval prose citing tab:tbl3',
+            auto_apply: true,
+            variants: [
+              {
+                id: 'v1',
+                label: 'Draft',
+                hunks: [
+                  {
+                    operation: 'insert_after',
+                    block_id: tblBlk.id,
+                    proposed_tex: 'We evaluate online adaptation in Table~\\ref{tab:tbl3}, improving Macro-F1 by 9.45\\%.',
+                    proposed_zh: '我们在表~\\ref{tab:tbl3}中评估在线适应，将 Macro-F1 提升 9.45\\%。',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const evalAfter = s2.get(3).result.structuredContent.paper.sections.find((s) => s.id === evalSec.id);
+    assert.equal(evalAfter.blocks.length, 2);
+    assert.equal(evalAfter.blocks[0].type, 'table');
+    assert.ok(!evalAfter.blocks[0].zh, 'Table block must NOT steal prose Chinese');
+    assert.equal(evalAfter.blocks[1].type, 'paragraph');
+    assert.ok(evalAfter.blocks[1].zh.includes('tab:tbl3'));
+
+    // Simulate legacy corrupted paper.json where prose ZH ended up on tblBlk.zh while evalAfter.blocks[1].zh is empty
+    const pjPath = path.join(dataDir, 'papers', paperId, 'paper.json');
+    const corrupted = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const cEval = corrupted.sections.find((s) => s.id === evalSec.id);
+    const rescuedZh = cEval.blocks[1].zh;
+    cEval.blocks[0].zh = rescuedZh;
+    cEval.blocks[1].zh = undefined;
+    fs.writeFileSync(pjPath, JSON.stringify(corrupted, null, 2), 'utf8');
+
+    const s3 = await runMcpSessionSequential(dataDir, [
+      ...initSteps(),
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'app_get_paper', arguments: { paper_id: paperId } },
+      },
+    ]);
+    const healedEval = s3.get(2).result.structuredContent.paper.sections.find((s) => s.id === evalSec.id);
+    assert.ok(!healedEval.blocks[0].zh, 'Pass C must clear misassigned prose from table block');
+    assert.equal(healedEval.blocks[1].zh, rescuedZh, 'Pass C must move rescued prose onto matching paragraph citing tab:tbl3');
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});

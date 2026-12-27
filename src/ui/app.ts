@@ -55,7 +55,7 @@ import {
   renderProposalStickyBar,
   renderWritingSubbar,
 } from './diffAndProposals.js';
-import { renderAcademicText, renderEquationBlock, splitAlignedSubParagraphs } from './latexRender.js';
+import { renderAcademicText, renderEquationBlock, renderLatexTableHtml, splitAlignedSubParagraphs } from './latexRender.js';
 import { escHtml, renderMarkdown } from './markdown.js';
 import {
   renderApiAndTranslationModalBody,
@@ -2595,6 +2595,49 @@ function renderBlock(blk: ContentBlock, sec: Section, doc: PaperDocument, readOn
                 ${blk.captionZh ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}" data-force="1" title="重新翻译此图注（原样保留 \\cite / \\ref / 公式）">🔄 重译图注</button>` : ''}
               </div>`
             : ''
+        }
+        ${!readOnly ? renderTexInlineEditor(blk) : ''}
+        ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.captionZh, bibEntries: doc.bibEntries, defaultViewMode: state.proposalViewMode, hunkViewModes: state.proposalHunkViewModes }) : ''}
+      </div>
+    `;
+  }
+
+  if (blk.type === 'table') {
+    const capEn = (blk.captionEn || '').trim();
+    const capEnText = capEn ? `**Table:** ${capEn}` : blk.en;
+    const capEnHtml = isLatex ? renderAcademicText(capEnText, doc.bibEntries) : escHtml(capEnText);
+    const tableSource = String(blk.meta?.expandedTableTex || blk.rawTex || '');
+    const tableHtml = isLatex ? renderLatexTableHtml(tableSource, doc.bibEntries) : null;
+    const hasCapZh = Boolean(blk.captionZh && blk.captionZh.trim());
+    return `
+      <div class="table-box" id="blk-${escHtml(blk.id)}">
+        ${
+          canEditTex
+            ? `
+          <div class="block-toolbar">
+            <span style="font-size:10.5px;color:var(--text-soft);margin-right:auto;font-family:monospace;">${escHtml(blk.id)}${blk.sourceSpan ? ` · L${blk.sourceSpan.startLine}` : ''}</span>
+            ${hasCapZh ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}" data-force="1" title="重新翻译此表注（原样保留 \\cite / \\ref / 公式）">🔄 重译表注</button>` : ''}
+            <button class="mini-btn" data-action="toggle-edit-tex" data-block-id="${escHtml(blk.id)}">${state.editingTexBlockId === blk.id ? '收起源码' : '&lt;/&gt; 源码/微调'}</button>
+            <button class="mini-btn" data-action="quick-revise-block" data-block-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}">✨ 请 Agent 改此表</button>
+            <button class="mini-btn" data-action="add-direct-note" data-kind="block" data-target-id="${escHtml(blk.id)}" data-sec-id="${escHtml(sec.id)}" data-label="${escHtml((capEn || 'Table').slice(0, 42))}">✎ 批注</button>
+          </div>
+        `
+            : ''
+        }
+        <div class="table-cap bi-row">
+          <div class="bi-en" data-hl-block="${escHtml(blk.id)}" data-hl-lang="en">${capEnHtml}</div>
+          <div class="bi-zh" ${hasCapZh ? `data-hl-block="${escHtml(blk.id)}" data-hl-lang="zh"` : ''}>
+            ${
+              hasCapZh
+                ? `${blk.zhStale && !readOnly ? `<div class="stale-banner"><span>表注英文已改动，译文待同步</span><button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🔄 同步译文</button></div>` : ''}${renderAcademicText(blk.captionZh!, doc.bibEntries)}`
+                : `<div class="untranslated-box"><span>暂无表注翻译</span>${!readOnly ? `<button class="mini-btn" data-action="translate-block" data-sec-id="${escHtml(sec.id)}" data-block-id="${escHtml(blk.id)}">🌐 译表注</button>` : ''}</div>`
+            }
+          </div>
+        </div>
+        ${
+          tableHtml
+            ? tableHtml
+            : `<div class="tex-table-fallback">该表格使用了自定义宏或外部文件，暂无法直接解析为网格预览；可点击上方「&lt;/&gt; 源码/微调」查看原始 LaTeX。</div>`
         }
         ${!readOnly ? renderTexInlineEditor(blk) : ''}
         ${!readOnly ? renderInlineProposalsForBlock(blk.id, state.proposals, state.expandedProposalIds, { oldZh: blk.captionZh, bibEntries: doc.bibEntries, defaultViewMode: state.proposalViewMode, hunkViewModes: state.proposalHunkViewModes }) : ''}

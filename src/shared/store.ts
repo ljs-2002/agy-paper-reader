@@ -639,6 +639,52 @@ export class PaperReaderStore {
         }
       }
     }
+
+    // Pass C: rescue misassigned prose paragraph Chinese sitting on a `table` block
+    for (const sec of sections) {
+      for (const b of sec.blocks) {
+        if (b.type !== 'table' || !b.zh || b.captionZh) continue;
+        const zhTrim = b.zh.trim();
+        const refMatch = /\\ref\{(tab:[^}]+)\}/.exec(zhTrim);
+        const capLen = (b.captionEn || b.en || '').length;
+        const isMisassignedProse = Boolean(refMatch) || zhTrim.length > Math.max(260, capLen * 2.2);
+        if (!isMisassignedProse) continue;
+
+        if (refMatch) {
+          const refNeedle = `\\ref{${refMatch[1]}}`;
+          let targetPara: PaperDocument['sections'][number]['blocks'][number] | null = null;
+          for (const s2 of sections) {
+            for (const p of s2.blocks) {
+              if (p.type !== 'paragraph' || (p.zh && p.zh.trim())) continue;
+              if ((p.en && p.en.includes(refNeedle)) || (p.rawTex && p.rawTex.includes(refNeedle))) {
+                targetPara = p;
+                break;
+              }
+            }
+            if (targetPara) break;
+          }
+          if (targetPara) {
+            targetPara.zh = zhTrim;
+            targetPara.zhForEnHash = targetPara.enHash;
+            targetPara.zhStale = false;
+            if (targetPara.enHash) {
+              zhByHash[targetPara.enHash] = zhTrim;
+              zhCacheDirty = true;
+            }
+          }
+        }
+
+        if (b.enHash && zhByHash[b.enHash]?.trim() === zhTrim) {
+          delete zhByHash[b.enHash];
+          zhCacheDirty = true;
+        }
+        b.zh = undefined;
+        b.zhStale = false;
+        b.zhForEnHash = undefined;
+        changed = true;
+      }
+    }
+
     return { changed, zhCacheDirty };
   }
 
